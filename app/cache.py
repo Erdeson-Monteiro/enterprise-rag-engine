@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from threading import RLock
 
 from app.embeddings import HashEmbedding, cosine_similarity
 from app.schemas import SearchResult
@@ -15,14 +16,27 @@ class SemanticCache:
         self.threshold = threshold
         self.embedder = HashEmbedding(vector_size)
         self.entries: dict[str, CacheEntry] = {}
+        self._lock = RLock()
 
     def get(self, query: str) -> list[SearchResult] | None:
-        vector = self.embedder.embed(query)
-        best = max(
-            (cosine_similarity(vector, entry.vector), entry.results)
-            for entry in self.entries.values()
-        ) if self.entries else (0.0, None)
-        return best[1] if best[0] >= self.threshold else None
+        with self._lock:
+            vector = self.embedder.embed(query)
+            best = (
+                max(
+                    (cosine_similarity(vector, entry.vector), entry.results)
+                    for entry in self.entries.values()
+                )
+                if self.entries
+                else (0.0, None)
+            )
+            return best[1] if best[0] >= self.threshold else None
 
     def set(self, query: str, results: list[SearchResult]) -> None:
-        self.entries[query] = CacheEntry(self.embedder.embed(query), results)
+        if not results:
+            return
+        with self._lock:
+            self.entries[query] = CacheEntry(self.embedder.embed(query), results)
+
+    def clear(self) -> None:
+        with self._lock:
+            self.entries.clear()

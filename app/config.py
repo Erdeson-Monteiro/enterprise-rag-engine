@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,8 +13,8 @@ class Settings(BaseSettings):
     redis_host: str = "localhost"
     redis_port: int = 6379
     redis_db: int = 0
-    semantic_cache_threshold: float = 0.92
-    vector_size: int = 384
+    semantic_cache_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    vector_size: int = Field(default=384, ge=8)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

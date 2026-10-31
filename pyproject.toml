@@ -32,5 +32,8 @@ include = ["app*"]
 line-length = 100
 target-version = "py311"
 
+[tool.ruff.format]
+quote-style = "double"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
