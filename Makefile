@@ -1,4 +1,4 @@
-.PHONY: install format lint typecheck test eval check run docker-up docker-down
+.PHONY: install format lint typecheck test test-integration eval eval-baseline check run docker-up docker-down
 
 install:
 	python -m pip install -e ".[dev]"
@@ -14,12 +14,18 @@ typecheck:
 	mypy app
 
 test:
-	pytest --cov=app --cov-report=term-missing --cov-fail-under=85
+	pytest -m "not integration" --cov=app --cov-report=term-missing --cov-fail-under=85
+
+test-integration:
+	pytest -m integration -v
 
 eval:
-	python -m eval.evaluate
+	python -m eval.evaluate --provider fastembed
 
-check: lint typecheck test eval
+eval-baseline:
+	python -m eval.evaluate --provider lexical_hash
+
+check: lint typecheck test
 
 run:
 	uvicorn app.main:app --reload

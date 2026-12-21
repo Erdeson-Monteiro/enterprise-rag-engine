@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -17,7 +19,7 @@ class Document(BaseModel):
     )
 
     id: str = Field(min_length=1, max_length=128)
-    text: str = Field(min_length=1, max_length=50_000)
+    text: str = Field(min_length=1, max_length=100_000)
     metadata: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("id", "text")
@@ -61,6 +63,7 @@ class DocumentResponse(BaseModel):
 class DeleteDocumentResponse(BaseModel):
     id: str
     deleted: bool
+    deleted_chunks: int
     total_documents: int
 
 
@@ -69,9 +72,10 @@ class SearchRequest(BaseModel):
         extra="forbid",
         json_schema_extra={
             "example": {
-                "query": "autenticacao multifator seguranca",
+                "query": "como solicitar descanso anual remunerado",
                 "top_k": 5,
-                "filters": {"department": "it"},
+                "mode": "hybrid",
+                "filters": {"department": "hr"},
                 "use_reranker": True,
             }
         },
@@ -79,9 +83,10 @@ class SearchRequest(BaseModel):
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=100)
+    mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
     filters: dict[str, str] | None = Field(
         default=None,
-        description="Exact-match metadata filters applied to both vector and lexical retrieval.",
+        description="Exact-match metadata filters applied to both dense and sparse retrieval.",
     )
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     use_reranker: bool = True
@@ -131,13 +136,14 @@ class AskRequest(BaseModel):
             "example": {
                 "query": "Qual é a política de autenticação para sistemas críticos?",
                 "top_k": 3,
-                "filters": {"department": "it"},
+                "filters": {"department": "security"},
             }
         },
     )
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=3, ge=1, le=20)
+    mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
     filters: dict[str, str] | None = None
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     use_reranker: bool = True
@@ -171,6 +177,7 @@ class AskResponse(BaseModel):
     citations: list[Citation]
     sources: list[SearchResult]
     cache_hit: bool = False
+    llm_called: bool = True
     provider: str
     latency_ms: float = 0.0
 

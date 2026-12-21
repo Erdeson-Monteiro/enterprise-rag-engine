@@ -10,10 +10,18 @@ services:
       APP_ENV: production
       VECTOR_STORE_BACKEND: qdrant
       CACHE_BACKEND: redis
+      RATE_LIMIT_BACKEND: redis
+      EMBEDDING_PROVIDER: fastembed
+      SPARSE_PROVIDER: fastembed_bm25
+      RERANKER_PROVIDER: fastembed
+      FUSION_STRATEGY: rrf
       QDRANT_HOST: qdrant
       QDRANT_PORT: 6333
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      FASTEMBED_CACHE_DIR: /app/.cache/fastembed
+    volumes:
+      - fastembed_cache:/app/.cache/fastembed
     depends_on:
       qdrant:
         condition: service_healthy
@@ -29,12 +37,12 @@ services:
         ]
       interval: 15s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 6
+      start_period: 60s
     restart: unless-stopped
 
   qdrant:
-    image: qdrant/qdrant:v1.12.5
+    image: qdrant/qdrant:v1.15.5
     ports:
       - "6333:6333"
     volumes:
@@ -51,7 +59,7 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7-alpine
+    image: redis/redis-stack-server:7.4.0-v3
     ports:
       - "6379:6379"
     healthcheck:
@@ -63,3 +71,4 @@ services:
 
 volumes:
   qdrant_data:
+  fastembed_cache:

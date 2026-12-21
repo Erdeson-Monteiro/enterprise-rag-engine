@@ -1,114 +1,306 @@
 {
   "documents": [
     {
-      "id": "sec-mfa",
-      "text": "A política de segurança corporativa exige autenticação multifator (MFA) obrigatória com token FIDO2 ou app autenticador para acesso à VPN, cloud AWS e repositórios críticos.",
-      "metadata": {"department": "security", "type": "policy"}
+      "id": "hr-ferias-clt",
+      "text": "Colaboradores CLT adquirem direito a 30 dias de férias anuais remuneradas após 12 meses de contrato. A solicitação deve ser aberta no portal Gente com 30 dias de antecedência e pode ser fracionada em até três períodos.",
+      "metadata": {"department": "hr", "topic": "vacations"}
     },
     {
-      "id": "sec-lgpd",
-      "text": "Conformidade com a LGPD exige anonimização de dados pessoais sensíveis (PII) em logs de aplicação, retenção máxima de 90 dias e consentimento auditável do titular.",
-      "metadata": {"department": "legal", "type": "compliance"}
+      "id": "hr-ferias-estagio",
+      "text": "Estagiários têm direito a recesso remunerado de 30 dias a cada 12 meses de estágio, preferencialmente coincidente com as férias escolares. O pedido é validado pelo gestor direto e pela instituição de ensino.",
+      "metadata": {"department": "hr", "topic": "vacations"}
     },
     {
-      "id": "hr-vacations",
-      "text": "O manual de férias do RH determina que o colaborador deve solicitar descanso anual com 30 dias de antecedência no portal interno, podendo fracionar em até três períodos.",
-      "metadata": {"department": "hr", "type": "handbook"}
+      "id": "hr-ferias-pj",
+      "text": "Prestadores de serviço PJ não possuem férias trabalhistas pela CLT, mas contratos acima de um ano preveem janela de descanso acordada de 15 dias úteis por ano sem desconto na nota fiscal, mediante aviso de 20 dias.",
+      "metadata": {"department": "hr", "topic": "vacations"}
     },
     {
-      "id": "hr-onboarding",
-      "text": "No onboarding de engenharia, novos desenvolvedores recebem notebook criptografado, acesso SSO, treinamento de arquitetura segura e um buddy técnico durante as primeiras quatro semanas.",
-      "metadata": {"department": "hr", "type": "onboarding"}
+      "id": "hr-ferias-ti-plantao",
+      "text": "A política de férias da equipe de TI e SRE proíbe sobreposição de ausência entre titular e backup de plantão crítico. O calendário de escala deve ser fechado com 45 dias de antecedência no PagerDuty.",
+      "metadata": {"department": "it", "topic": "vacations"}
     },
     {
-      "id": "sre-incident",
-      "text": "Runbook de incidentes SEV1: abrir sala de crise em até 5 minutos, designar Incident Commander, publicar atualização de status a cada 15 minutos e concluir post-mortem sem culpa em 48 horas.",
-      "metadata": {"department": "sre", "type": "runbook"}
+      "id": "hr-banco-horas",
+      "text": "Horas extras registradas em dias úteis entram no banco de horas com compensação em até 6 meses. Folgas compensatórias de até dois dias exigem aprovação simples do líder direto com 48 horas de aviso.",
+      "metadata": {"department": "hr", "topic": "timeoff"}
     },
     {
-      "id": "sre-backup",
-      "text": "A estratégia de disaster recovery executa snapshots horários do Qdrant e replicação cross-region com RPO de 15 minutos e RTO máximo de 30 minutos.",
-      "metadata": {"department": "sre", "type": "architecture"}
+      "id": "hr-licenca-parental",
+      "text": "A licença-maternidade corporativa tem duração estendida de 180 dias pelo programa Empresa Cidadã, e a licença-paternidade é de 30 dias corridos, aplicáveis também a casos de adoção.",
+      "metadata": {"department": "hr", "topic": "leave"}
     },
     {
-      "id": "arch-hybrid",
-      "text": "A busca híbrida combina similaridade vetorial cosseno com ranking lexical BM25 e Reciprocal Rank Fusion (RRF), reduzindo falsos negativos em siglas técnicas e termos raros.",
-      "metadata": {"department": "engineering", "type": "architecture"}
+      "id": "sec-mfa-vpn",
+      "text": "O acesso à VPN corporativa e aos ambientes AWS de produção exige autenticação multifator (MFA) com chave de hardware FIDO2/YubiKey ou aplicativo TOTP aprovado pela equipe de segurança.",
+      "metadata": {"department": "security", "topic": "auth"}
     },
     {
-      "id": "arch-cache",
-      "text": "O cache semântico em Redis armazena embeddings de consultas anteriores com TTL configurável e threshold de similaridade 0.92 para cortar custos de API de LLM e baixar a latência p95.",
-      "metadata": {"department": "engineering", "type": "architecture"}
+      "id": "sec-reset-senha",
+      "text": "Colaboradores que perderam ou esqueceram a senha corporativa devem iniciar o fluxo de autoatendimento no Identity Provider (Okta) validando o segundo fator cadastrado ou acionar o Service Desk por chamada de vídeo.",
+      "metadata": {"department": "security", "topic": "auth"}
     },
     {
-      "id": "arch-ratelimit",
-      "text": "O gateway da API aplica rate limiting por janela deslizante de 120 requisições por minuto por cliente, retornando HTTP 429 com cabeçalho Retry-After quando o limite é excedido.",
-      "metadata": {"department": "engineering", "type": "security"}
+      "id": "sec-kms-rotacao",
+      "text": "Chaves simétricas de criptografia no AWS KMS passam por rotação automática anual. Segredos de banco de dados no Secrets Manager são rotacionados a cada 30 dias sem indisponibilidade.",
+      "metadata": {"department": "security", "topic": "crypto"}
     },
     {
-      "id": "ops-metrics",
-      "text": "A observabilidade expõe métricas no formato Prometheus em /metrics com contagem de cache hits, latência HTTP por rota e logs estruturados em JSON correlacionados por X-Request-ID.",
-      "metadata": {"department": "sre", "type": "observability"}
+      "id": "sec-acesso-terceiros",
+      "text": "Consultores externos e fornecedores recebem credenciais temporárias com expiração automática em 90 dias, princípio do menor privilégio e revisão trimestral obrigatória pelo sponsor interno.",
+      "metadata": {"department": "security", "topic": "access"}
     },
     {
-      "id": "ops-cicd",
-      "text": "O pipeline de CI/CD no GitHub Actions executa Ruff lint e formatação, checagem estática Mypy, testes Pytest com cobertura mínima de 85% e validação de build da imagem Docker.",
-      "metadata": {"department": "engineering", "type": "devops"}
+      "id": "sec-cve-8841",
+      "text": "Boletim de segurança CVE-2025-8841 (CVSS 9.1): falha de desserialização remota no parser XML do gateway legado. Mitigação imediata exige atualização para a versão 4.18.2 em até 24 horas.",
+      "metadata": {"department": "security", "topic": "vulnerability"}
     },
     {
-      "id": "finops-llm",
-      "text": "Diretrizes de FinOps para IA generativa recomendam usar chunking semântico de 500 caracteres, filtrar contexto por metadados e rotear consultas simples para modelos compactos ou Ollama local.",
-      "metadata": {"department": "finops", "type": "guideline"}
+      "id": "sec-cve-7712",
+      "text": "Boletim de segurança CVE-2025-7712 (CVSS 6.4): vazamento de cabeçalho interno em proxy reverso sob requisições HTTP/2 malformadas. Correção programada na janela de manutenção de 7 dias.",
+      "metadata": {"department": "security", "topic": "vulnerability"}
+    },
+    {
+      "id": "sec-pci-836",
+      "text": "Conformidade PCI-DSS 4.0 requisito 8.3.6 determina comprimento mínimo de 12 caracteres alfanuméricos para senhas em contas de serviço e usuários no ambiente de dados de cartão (CDE).",
+      "metadata": {"department": "security", "topic": "compliance"}
+    },
+    {
+      "id": "sec-pci-1021",
+      "text": "Conformidade PCI-DSS 4.0 requisito 10.2.1 exige trilhas de auditoria imutáveis para todo acesso administrativo ao ambiente CDE, com envio em tempo real para o SIEM corporativo.",
+      "metadata": {"department": "security", "topic": "compliance"}
+    },
+    {
+      "id": "sre-err-5042",
+      "text": "Código ERR-5042: timeout na integração com o gateway externo de pagamentos (upstream > 8s). Verificar circuit breaker do serviço checkout-api, latência da adquirente e ativar failover secundário.",
+      "metadata": {"department": "sre", "topic": "errors"}
+    },
+    {
+      "id": "sre-err-5048",
+      "text": "Código ERR-5048: esgotamento do pool de conexões PgBouncer no banco Postgres primário. Checar queries lentas travando locks, aumentar max_client_conn temporariamente e matar transações ociosas.",
+      "metadata": {"department": "sre", "topic": "errors"}
+    },
+    {
+      "id": "sre-err-4291",
+      "text": "Código ERR-4291: cota por minuto excedida na API de antifraude parceira. Acionar fila de retentativa exponencial com jitter e reduzir concorrência do consumer fraud-worker.",
+      "metadata": {"department": "sre", "topic": "errors"}
+    },
+    {
+      "id": "sre-err-3019",
+      "text": "Código ERR-3019: handshake mTLS rejeitado por certificado cliente expirado entre billing-service e ledger-core. Renovar certificado no cert-manager e validar cadeia CA intermediária.",
+      "metadata": {"department": "sre", "topic": "errors"}
+    },
+    {
+      "id": "sre-err-5011",
+      "text": "Código ERR-5011: OOMKilled (exit code 137) nos pods do worker de embeddings durante ingestão de PDFs extensos. Reduzir batch_size para 32 e elevar memory limit para 4Gi no manifest Kubernetes.",
+      "metadata": {"department": "sre", "topic": "errors"}
+    },
+    {
+      "id": "sre-sev1",
+      "text": "Runbook SEV1 (indisponibilidade total ou perda financeira): abrir sala de crise em até 5 minutos, nomear Incident Commander, enviar updates a cada 15 minutos e concluir post-mortem sem culpa em 48 horas.",
+      "metadata": {"department": "sre", "topic": "incidents"}
+    },
+    {
+      "id": "sre-sev2",
+      "text": "Runbook SEV2 (degradação parcial sem queda completa): triagem em até 20 minutos pelo engenheiro de plantão, atualização de status a cada 60 minutos e registro de ações preventivas no backlog semanal.",
+      "metadata": {"department": "sre", "topic": "incidents"}
+    },
+    {
+      "id": "sre-dr-qdrant",
+      "text": "Plano de disaster recovery do Qdrant: snapshots incrementais a cada 15 minutos replicados para bucket S3 em outra região geográfica, garantindo RPO de 15 minutos e RTO máximo de 30 minutos.",
+      "metadata": {"department": "sre", "topic": "backup"}
+    },
+    {
+      "id": "fin-viagem-nacional",
+      "text": "Política de reembolso de viagem nacional: limite diário de R$ 150 para alimentação e R$ 450 para hospedagem em capitais. Notas fiscais devem ser anexadas no aplicativo Expensify em até 10 dias úteis.",
+      "metadata": {"department": "finance", "topic": "expenses"}
+    },
+    {
+      "id": "fin-viagem-internacional",
+      "text": "Política de viagem internacional: exige aprovação prévia da diretoria, seguro-viagem corporativo obrigatório e teto diário de USD 95 para alimentação e USD 280 para hotel, convertidos pelo câmbio PTAX.",
+      "metadata": {"department": "finance", "topic": "expenses"}
+    },
+    {
+      "id": "fin-cartao-corporativo",
+      "text": "Cartão corporativo é concedido a gerentes e diretoria para despesas recorrentes de nuvem, eventos e deslocamentos. Faturas devem ser conciliadas mensalmente até o quinto dia útil sob risco de bloqueio.",
+      "metadata": {"department": "finance", "topic": "expenses"}
+    },
+    {
+      "id": "fin-compras-50k",
+      "text": "Aquisições de software ou serviços acima de R$ 50.000 exigem três cotações formais, parecer técnico de segurança da informação, revisão jurídica do contrato e assinatura dupla do CFO e VP da área.",
+      "metadata": {"department": "finance", "topic": "procurement"}
+    },
+    {
+      "id": "fin-home-office",
+      "text": "Auxílio de infraestrutura para trabalho remoto reembolsa até R$ 2.000 únicos na admissão para cadeira ergonômica e monitor, além de ajuda mensal fixa de R$ 180 para internet e energia elétrica.",
+      "metadata": {"department": "finance", "topic": "benefits"}
+    },
+    {
+      "id": "fin-adiantamento",
+      "text": "Colaboradores sem cartão corporativo podem solicitar adiantamento em dinheiro para deslocamentos com pelo menos 7 dias úteis de antecedência. A prestação de contas ocorre no retorno da viagem.",
+      "metadata": {"department": "finance", "topic": "expenses"}
+    },
+    {
+      "id": "legal-lgpd-logs",
+      "text": "Diretriz LGPD para telemetria: dados pessoais sensíveis (CPF, e-mail, telefone) devem ser mascarados antes de gravar logs de aplicação, com expurgo automático após 90 dias.",
+      "metadata": {"department": "legal", "topic": "lgpd"}
+    },
+    {
+      "id": "legal-lgpd-dsar",
+      "text": "Solicitações de exclusão ou portabilidade de dados pelo titular (DSAR) devem ser atendidas em até 15 dias corridos após confirmação de identidade, registrando protocolo no portal do DPO.",
+      "metadata": {"department": "legal", "topic": "lgpd"}
+    },
+    {
+      "id": "legal-lgpd-transf-intl",
+      "text": "Transferência internacional de dados pessoais para provedores fora do Brasil requer cláusulas contratuais padrão (SCC), avaliação de risco de transferência e aprovação formal do encarregado de dados.",
+      "metadata": {"department": "legal", "topic": "lgpd"}
+    },
+    {
+      "id": "legal-retencao-fiscal",
+      "text": "Documentos contábeis, notas fiscais emitidas e backups fiscais devem permanecer armazenados em storage imutável WORM por no mínimo 7 anos para atendimento a fiscalizações tributárias.",
+      "metadata": {"department": "legal", "topic": "retention"}
+    },
+    {
+      "id": "legal-soc2",
+      "text": "A auditoria anual SOC 2 Type II avalia continuamente controles de disponibilidade, integridade de processamento e confidencialidade com evidências automatizadas coletadas trimestralmente no Vanta.",
+      "metadata": {"department": "legal", "topic": "compliance"}
+    },
+    {
+      "id": "legal-classificacao-dados",
+      "text": "Classificação da informação: Público, Interno, Confidencial e Restrito. Arquivos marcados como Restrito não podem sair do ambiente gerenciado nem ser colados em ferramentas públicas de IA generativa.",
+      "metadata": {"department": "legal", "topic": "governance"}
+    },
+    {
+      "id": "arch-qdrant-hybrid",
+      "text": "A busca híbrida executa vetores densos multilíngues e vetores esparsos Qdrant/bm25 com Modifier.IDF nativamente no Qdrant usando Prefetch e Reciprocal Rank Fusion (RRF) no servidor, sem estado em RAM.",
+      "metadata": {"department": "engineering", "topic": "search"}
+    },
+    {
+      "id": "arch-redis-hnsw",
+      "text": "O cache semântico utiliza Redis Stack com índice vetorial RediSearch HNSW (FT.SEARCH KNN 1), pré-filtragem por TAG de metadados e TTL nativo, resolvendo buscas aproximadas em um único round-trip O(log N).",
+      "metadata": {"department": "engineering", "topic": "cache"}
+    },
+    {
+      "id": "arch-rate-limit-redis",
+      "text": "O controle de vazão distribuído armazena timestamps em Sorted Sets (ZSET) no Redis por IP real extraído de X-Forwarded-For, garantindo limites consistentes entre múltiplas réplicas atrás do load balancer.",
+      "metadata": {"department": "engineering", "topic": "security"}
+    },
+    {
+      "id": "arch-prometheus-hist",
+      "text": "O endpoint /metrics expõe histogramas Prometheus (rag_http_request_duration_seconds_bucket) permitindo calcular percentis p50, p95 e p99 no Grafana via histogram_quantile, além de hits/misses do cache.",
+      "metadata": {"department": "engineering", "topic": "observability"}
+    },
+    {
+      "id": "arch-ci-services",
+      "text": "O pipeline de integração contínua executa lint Ruff, checagem estática Mypy, testes unitários com cobertura mínima de 85% e uma suite separada contra containers reais de Qdrant e Redis Stack.",
+      "metadata": {"department": "engineering", "topic": "devops"}
+    },
+    {
+      "id": "arch-postgres-zero-downtime",
+      "text": "Migrações de schema no PostgreSQL seguem padrão Expand-and-Contract: criar colunas nullable primeiro, preencher em lote com backfill assíncrono, publicar código dual-write e só remover colunas antigas na release seguinte.",
+      "metadata": {"department": "engineering", "topic": "database"}
+    },
+    {
+      "id": "arch-feature-flags",
+      "text": "Novas funcionalidades em produção usam rollout canário via feature flags (1%, 10%, 50%, 100%) com rollback instantâneo sem redeploy caso a taxa de erro 5xx ultrapasse 0,5%.",
+      "metadata": {"department": "engineering", "topic": "release"}
+    },
+    {
+      "id": "arch-api-versioning",
+      "text": "Contratos públicos REST mantêm retrocompatibilidade por 12 meses após aviso de depreciação no cabeçalho Sunset. Quebras de contrato exigem novo prefixo major (/v2/) e guia de migração.",
+      "metadata": {"department": "engineering", "topic": "api"}
+    },
+    {
+      "id": "prod-sla-enterprise",
+      "text": "O plano Enterprise garante acordo de nível de serviço (SLA) de 99,95% de disponibilidade mensal, suporte dedicado 24x7 em canal Slack privado e crédito proporcional em fatura caso o SLA seja violado.",
+      "metadata": {"department": "product", "topic": "plans"}
+    },
+    {
+      "id": "prod-sla-pro",
+      "text": "O plano Pro oferece disponibilidade alvo de 99,5% em horário estendido, suporte por ticket com primeira resposta em até 4 horas úteis e até 500 mil documentos indexados.",
+      "metadata": {"department": "product", "topic": "plans"}
+    },
+    {
+      "id": "prod-sla-starter",
+      "text": "O plano Starter é voltado a provas de conceito sem garantia contratual de SLA, suporte comunitário e cota máxima de 10 mil documentos com 60 requisições por minuto.",
+      "metadata": {"department": "product", "topic": "plans"}
+    },
+    {
+      "id": "prod-cancelamento-estorno",
+      "text": "Clientes anuais podem cancelar a assinatura a qualquer momento no painel de faturamento. Em cancelamentos nos primeiros 14 dias há devolução integral; após esse prazo o acesso segue até o fim do ciclo ou gera crédito pro-rata em planos Enterprise.",
+      "metadata": {"department": "product", "topic": "billing"}
+    },
+    {
+      "id": "prod-webhook-hmac",
+      "text": "Webhooks de eventos são assinados com HMAC-SHA256 no cabeçalho X-Signature-256 usando o segredo do endpoint e timestamp tolerado em janela de 5 minutos para evitar ataques de replay.",
+      "metadata": {"department": "product", "topic": "integrations"}
+    },
+    {
+      "id": "prod-upload-limites",
+      "text": "O endpoint de upload de arquivos aceita documentos nos formatos PDF, Markdown (.md) e texto puro (.txt) com limite padrão de 5 MB por arquivo e segmentação automática em chunks.",
+      "metadata": {"department": "product", "topic": "ingestion"}
+    },
+    {
+      "id": "prod-export-csv",
+      "text": "Relatórios analíticos acima de 50 mil linhas são processados em job assíncrono que gera arquivo CSV compactado em gzip com link pré-assinado válido por 24 horas.",
+      "metadata": {"department": "product", "topic": "reporting"}
+    },
+    {
+      "id": "prod-oauth-pkce",
+      "text": "Aplicativos móveis e SPAs devem autenticar via OAuth 2.0 Authorization Code Flow com PKCE (S256), sem armazenar client_secret no dispositivo do usuário e renovando refresh tokens com rotação.",
+      "metadata": {"department": "product", "topic": "auth"}
     }
   ],
   "queries": [
-    {
-      "query": "autenticacao multifator acesso VPN e repositorios",
-      "relevant_ids": ["sec-mfa"]
-    },
-    {
-      "query": "retencao de logs e anonimizacao PII conformidade LGPD",
-      "relevant_ids": ["sec-lgpd"]
-    },
-    {
-      "query": "como solicitar ferias com antecedencia no RH",
-      "relevant_ids": ["hr-vacations"]
-    },
-    {
-      "query": "onboarding novos desenvolvedores notebook criptografado SSO",
-      "relevant_ids": ["hr-onboarding"]
-    },
-    {
-      "query": "procedimento incidente SEV1 post mortem sala de crise",
-      "relevant_ids": ["sre-incident"]
-    },
-    {
-      "query": "disaster recovery RPO RTO snapshots Qdrant",
-      "relevant_ids": ["sre-backup"]
-    },
-    {
-      "query": "busca hibrida BM25 e Reciprocal Rank Fusion siglas",
-      "relevant_ids": ["arch-hybrid"]
-    },
-    {
-      "query": "cache semantico Redis TTL reduzir custos LLM",
-      "relevant_ids": ["arch-cache"]
-    },
-    {
-      "query": "HTTP 429 Retry-After janela deslizante rate limiting",
-      "relevant_ids": ["arch-ratelimit"]
-    },
-    {
-      "query": "metricas Prometheus /metrics logs JSON X-Request-ID",
-      "relevant_ids": ["ops-metrics"]
-    },
-    {
-      "query": "GitHub Actions Ruff Mypy Pytest cobertura Docker",
-      "relevant_ids": ["ops-cicd"]
-    },
-    {
-      "query": "FinOps chunking 500 caracteres modelos Ollama local",
-      "relevant_ids": ["finops-llm"]
-    }
+    {"category": "semantic_paraphrase", "query": "como pedir dias de descanso remunerado sendo contratado fixo", "relevant_ids": ["hr-ferias-clt"]},
+    {"category": "semantic_paraphrase", "query": "estudante que trabalha aqui tem direito a pausa no ano?", "relevant_ids": ["hr-ferias-estagio"]},
+    {"category": "semantic_paraphrase", "query": "autonomo com CNPJ consegue tirar dias de folga sem perder faturamento?", "relevant_ids": ["hr-ferias-pj"]},
+    {"category": "semantic_paraphrase", "query": "esqueci minha credencial de entrada na empresa o que faco", "relevant_ids": ["sec-reset-senha"]},
+    {"category": "semantic_paraphrase", "query": "quanto tempo a mae e o pai ficam afastados apos nascimento ou adocao", "relevant_ids": ["hr-licenca-parental"]},
+    {"category": "semantic_paraphrase", "query": "a empresa paga cadeira e internet para quem trabalha de casa?", "relevant_ids": ["fin-home-office"]},
+    {"category": "semantic_paraphrase", "query": "nao tenho cartao da firma como receber verba antes de viajar", "relevant_ids": ["fin-adiantamento"]},
+    {"category": "semantic_paraphrase", "query": "um cliente pediu para apagarmos todos os registros pessoais dele qual o prazo", "relevant_ids": ["legal-lgpd-dsar"]},
+    {"category": "semantic_paraphrase", "query": "posso colar documento sigiloso em chatbot externo de IA?", "relevant_ids": ["legal-classificacao-dados"]},
+    {"category": "semantic_paraphrase", "query": "quero encerrar meu contrato e pedir dinheiro de volta nos primeiros dias", "relevant_ids": ["prod-cancelamento-estorno"]},
+    {"category": "semantic_paraphrase", "query": "como alterar tabela no banco de dados sem derrubar o sistema", "relevant_ids": ["arch-postgres-zero-downtime"]},
+    {"category": "semantic_paraphrase", "query": "como liberar novidade aos poucos para 1 por cento dos usuarios e voltar atras rapido", "relevant_ids": ["arch-feature-flags"]},
+    {"category": "semantic_paraphrase", "query": "fornecedor externo precisa de acesso temporario por quanto tempo vale a conta", "relevant_ids": ["sec-acesso-terceiros"]},
+    {"category": "semantic_paraphrase", "query": "como saber se uma notificacao enviada para nossa URL veio mesmo da plataforma", "relevant_ids": ["prod-webhook-hmac"]},
+    {"category": "semantic_paraphrase", "query": "enviar dados de brasileiros para servidores nos Estados Unidos o que exige", "relevant_ids": ["legal-lgpd-transf-intl"]},
+    {"category": "semantic_paraphrase", "query": "como tirar folga usando horas acumuladas a mais no mes", "relevant_ids": ["hr-banco-horas"]},
+
+    {"category": "exact_technical", "query": "erro ERR-5042 checkout gateway", "relevant_ids": ["sre-err-5042"]},
+    {"category": "exact_technical", "query": "ERR-5048 PgBouncer conexoes", "relevant_ids": ["sre-err-5048"]},
+    {"category": "exact_technical", "query": "codigo ERR-4291 antifraude", "relevant_ids": ["sre-err-4291"]},
+    {"category": "exact_technical", "query": "ERR-3019 mTLS cert-manager", "relevant_ids": ["sre-err-3019"]},
+    {"category": "exact_technical", "query": "ERR-5011 exit code 137 OOMKilled", "relevant_ids": ["sre-err-5011"]},
+    {"category": "exact_technical", "query": "CVE-2025-8841 versao 4.18.2", "relevant_ids": ["sec-cve-8841"]},
+    {"category": "exact_technical", "query": "CVE-2025-7712 HTTP/2 proxy", "relevant_ids": ["sec-cve-7712"]},
+    {"category": "exact_technical", "query": "PCI-DSS 4.0 requisito 8.3.6 tamanho senha", "relevant_ids": ["sec-pci-836"]},
+    {"category": "exact_technical", "query": "PCI-DSS 4.0 requisito 10.2.1 SIEM", "relevant_ids": ["sec-pci-1021"]},
+    {"category": "exact_technical", "query": "SLA 99,95% Slack privado", "relevant_ids": ["prod-sla-enterprise"]},
+    {"category": "exact_technical", "query": "SLA 99,5% 500 mil documentos", "relevant_ids": ["prod-sla-pro"]},
+    {"category": "exact_technical", "query": "OAuth 2.0 PKCE S256 mobile", "relevant_ids": ["prod-oauth-pkce"]},
+    {"category": "exact_technical", "query": "FT.SEARCH KNN 1 HNSW RediSearch", "relevant_ids": ["arch-redis-hnsw"]},
+    {"category": "exact_technical", "query": "Modifier.IDF Prefetch Qdrant/bm25", "relevant_ids": ["arch-qdrant-hybrid"]},
+    {"category": "exact_technical", "query": "rag_http_request_duration_seconds_bucket histogram_quantile", "relevant_ids": ["arch-prometheus-hist"]},
+    {"category": "exact_technical", "query": "cabecalho Sunset migracao /v2/", "relevant_ids": ["arch-api-versioning"]},
+
+    {"category": "hard_negative", "query": "politica de ferias da equipe de TI e plantao PagerDuty", "relevant_ids": ["hr-ferias-ti-plantao"]},
+    {"category": "hard_negative", "query": "limite diario de hotel e alimentacao em viagem fora do Brasil em dolar", "relevant_ids": ["fin-viagem-internacional"]},
+    {"category": "hard_negative", "query": "teto de reembolso de hospedagem em capitais brasileiras no Expensify", "relevant_ids": ["fin-viagem-nacional"]},
+    {"category": "hard_negative", "query": "por quantos anos guardar notas fiscais e backups contabeis em WORM", "relevant_ids": ["legal-retencao-fiscal"]},
+    {"category": "hard_negative", "query": "prazo de expurgo automatico de logs de aplicacao com dados pessoais", "relevant_ids": ["legal-lgpd-logs"]},
+    {"category": "hard_negative", "query": "qual a diferenca de resposta em incidente parcial sem queda total", "relevant_ids": ["sre-sev2"]},
+    {"category": "hard_negative", "query": "protocolo quando o sistema cai totalmente com sala de crise em 5 minutos", "relevant_ids": ["sre-sev1"]},
+    {"category": "hard_negative", "query": "qual plano nao tem garantia contratual de disponibilidade e limita 10 mil docs", "relevant_ids": ["prod-sla-starter"]},
+    {"category": "hard_negative", "query": "compra de software de 80 mil reais quantas cotacoes e quem assina", "relevant_ids": ["fin-compras-50k"]},
+    {"category": "hard_negative", "query": "quem tem direito a cartao da empresa e quando fecha a conciliacao", "relevant_ids": ["fin-cartao-corporativo"]},
+    {"category": "hard_negative", "query": "rotacao automatica de chaves KMS e segredos de banco a cada 30 dias", "relevant_ids": ["sec-kms-rotacao"]},
+    {"category": "hard_negative", "query": "chave FIDO2 YubiKey obrigatoria para acessar VPN e AWS", "relevant_ids": ["sec-mfa-vpn"]},
+    {"category": "hard_negative", "query": "recuperacao de desastres do banco vetorial RPO 15 minutos e RTO 30", "relevant_ids": ["sre-dr-qdrant"]},
+    {"category": "hard_negative", "query": "como evitar que todos os clientes atras de load balancer caiam no mesmo limite de IP", "relevant_ids": ["arch-rate-limit-redis"]},
+    {"category": "hard_negative", "query": "quais formatos de documento e tamanho maximo o endpoint de upload suporta", "relevant_ids": ["prod-upload-limites"]},
+    {"category": "hard_negative", "query": "exportar tabela com 100 mil linhas em arquivo compactado com link temporario", "relevant_ids": ["prod-export-csv"]}
   ]
 }

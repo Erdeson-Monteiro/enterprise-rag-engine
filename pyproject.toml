@@ -5,18 +5,29 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "enterprise-rag-engine"
 version = "1.0.0"
-description = "Hybrid retrieval, reranking, semantic caching, and grounded RAG engine for enterprise AI."
+description = "Hybrid dense+sparse retrieval, Cross-Encoder reranking, vector semantic caching, and grounded RAG engine."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Erdeson Monteiro" }]
-keywords = ["rag", "fastapi", "qdrant", "redis", "bm25", "hybrid-search", "semantic-cache"]
+keywords = [
+  "rag",
+  "fastapi",
+  "qdrant",
+  "redis-stack",
+  "fastembed",
+  "hybrid-search",
+  "cross-encoder",
+  "semantic-cache",
+]
 dependencies = [
   "fastapi>=0.115,<1.0",
+  "fastembed>=0.4,<1.0",
   "httpx>=0.27,<1.0",
   "pydantic-settings>=2.6,<3.0",
-  "qdrant-client>=1.12,<2.0",
-  "rank-bm25>=0.2,<1.0",
+  "pypdf>=5.0,<6.0",
+  "python-multipart>=0.0.12,<1.0",
+  "qdrant-client>=1.15,<1.17",
   "redis>=5.2,<6.0",
   "uvicorn[standard]>=0.32,<1.0",
 ]
@@ -53,3 +64,6 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+  "integration: tests requiring live Qdrant and Redis Stack containers",
+]

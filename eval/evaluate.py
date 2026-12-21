@@ -1,12 +1,22 @@
+import argparse
 import json
 import math
 import statistics
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from app.reranker import LexicalCrossReranker, Reranker
+from app.embeddings import (
+    Embedder,
+    FastEmbedDenseEmbedding,
+    FastEmbedSparseEmbedding,
+    LexicalHashBaseline,
+    LexicalSparseBaseline,
+    SparseEmbedder,
+)
+from app.reranker import FastEmbedCrossEncoderReranker, LexicalCrossReranker, Reranker
 from app.retrieval import HybridSearchEngine
 from app.schemas import Document
 
@@ -16,6 +26,7 @@ DATASET_PATH = Path(__file__).with_name("dataset.json")
 @dataclass
 class EvaluationReport:
     mode: str
+    queries: int
     recall_at_1: float
     recall_at_3: float
     recall_at_5: float
@@ -23,25 +34,27 @@ class EvaluationReport:
     ndcg_at_5: float
     p50_ms: float
     p95_ms: float
+    by_category_r1: dict[str, float]
 
 
 def evaluate_mode(
-    mode: str,
+    mode_label: str,
     documents: list[Document],
     queries: list[dict[str, object]],
     *,
-    fusion_strategy: Literal["rrf", "weighted"] = "weighted",
-    vector_weight: float = 0.65,
-    lexical_weight: float = 0.35,
-    use_reranker: bool = True,
+    embedder: Embedder,
+    sparse_embedder: SparseEmbedder,
+    reranker: Reranker | None,
+    search_mode: Literal["hybrid", "dense", "sparse"],
+    fusion_strategy: Literal["rrf", "weighted"] = "rrf",
+    use_reranker: bool = False,
 ) -> EvaluationReport:
-    reranker: Reranker | None = LexicalCrossReranker() if use_reranker else None
     engine = HybridSearchEngine(
-        vector_size=384,
-        reranker=reranker,
+        vector_size=embedder.dimension,
+        embedder=embedder,
+        sparse_embedder=sparse_embedder,
+        reranker=reranker if use_reranker else None,
         fusion_strategy=fusion_strategy,
-        vector_weight=vector_weight,
-        lexical_weight=lexical_weight,
     )
     engine.upsert(documents)
 
@@ -51,18 +64,28 @@ def evaluate_mode(
     mrr_sum = 0.0
     ndcg_sum = 0.0
     latencies: list[float] = []
+    cat_hits: dict[str, int] = defaultdict(int)
+    cat_totals: dict[str, int] = defaultdict(int)
 
     for item in queries:
         query_text = str(item["query"])
+        category = str(item.get("category", "general"))
         relevant = set(item["relevant_ids"])  # type: ignore[arg-type]
 
         started = time.perf_counter()
-        results = engine.search(query_text, top_k=5, use_reranker=use_reranker)
+        results = engine.search(
+            query_text,
+            top_k=5,
+            mode=search_mode,
+            use_reranker=use_reranker,
+        )
         latencies.append((time.perf_counter() - started) * 1000)
 
         ranked_ids = [result.id for result in results]
+        cat_totals[category] += 1
         if any(doc_id in relevant for doc_id in ranked_ids[:1]):
             r1_hits += 1
+            cat_hits[category] += 1
         if any(doc_id in relevant for doc_id in ranked_ids[:3]):
             r3_hits += 1
         if any(doc_id in relevant for doc_id in ranked_ids[:5]):
@@ -84,9 +107,13 @@ def evaluate_mode(
     total = max(1, len(queries))
     sorted_lat = sorted(latencies)
     p95_idx = min(len(sorted_lat) - 1, math.ceil(0.95 * len(sorted_lat)) - 1)
+    by_category_r1 = {
+        cat: cat_hits[cat] / max(1, count) for cat, count in sorted(cat_totals.items())
+    }
 
     return EvaluationReport(
-        mode=mode,
+        mode=mode_label,
+        queries=len(queries),
         recall_at_1=r1_hits / total,
         recall_at_3=r3_hits / total,
         recall_at_5=r5_hits / total,
@@ -94,55 +121,96 @@ def evaluate_mode(
         ndcg_at_5=ndcg_sum / total,
         p50_ms=statistics.median(sorted_lat),
         p95_ms=sorted_lat[p95_idx],
+        by_category_r1=by_category_r1,
     )
 
 
-def run_benchmark(dataset_path: Path = DATASET_PATH) -> list[EvaluationReport]:
+def run_benchmark(
+    dataset_path: Path = DATASET_PATH,
+    *,
+    provider: Literal["fastembed", "lexical_hash"] = "fastembed",
+    dense_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    reranker_model: str = "BAAI/bge-reranker-v2-m3-int8",
+) -> list[EvaluationReport]:
     raw = json.loads(dataset_path.read_text(encoding="utf-8"))
     documents = [Document.model_validate(item) for item in raw["documents"]]
     queries: list[dict[str, object]] = raw["queries"]
 
-    configs: list[tuple[str, Literal["rrf", "weighted"], float, float, bool]] = [
-        ("Vector-only", "weighted", 1.0, 0.0, False),
-        ("BM25-only", "weighted", 0.0, 1.0, False),
-        ("Hybrid (Weighted)", "weighted", 0.65, 0.35, False),
-        ("Hybrid (RRF)", "rrf", 0.65, 0.35, False),
-        ("Hybrid (Weighted) + Reranker", "weighted", 0.65, 0.35, True),
-        ("Hybrid (RRF) + Reranker", "rrf", 0.65, 0.35, True),
+    embedder: Embedder
+    sparse_embedder: SparseEmbedder
+    reranker: Reranker
+    if provider == "fastembed":
+        embedder = FastEmbedDenseEmbedding(model_name=dense_model)
+        sparse_embedder = FastEmbedSparseEmbedding()
+        reranker = FastEmbedCrossEncoderReranker(model_name=reranker_model)
+    else:
+        embedder = LexicalHashBaseline(384)
+        sparse_embedder = LexicalSparseBaseline()
+        reranker = LexicalCrossReranker()
+
+    configs: list[
+        tuple[str, Literal["hybrid", "dense", "sparse"], Literal["rrf", "weighted"], bool]
+    ] = [
+        ("BM25-only (Sparse)", "sparse", "rrf", False),
+        ("Dense-only (Vector)", "dense", "rrf", False),
+        ("Hybrid (Weighted)", "hybrid", "weighted", False),
+        ("Hybrid (RRF)", "hybrid", "rrf", False),
+        ("Hybrid (RRF) + Cross-Encoder", "hybrid", "rrf", True),
     ]
 
     return [
         evaluate_mode(
-            name,
+            label,
             documents,
             queries,
+            embedder=embedder,
+            sparse_embedder=sparse_embedder,
+            reranker=reranker,
+            search_mode=search_mode,
             fusion_strategy=strategy,
-            vector_weight=w_vec,
-            lexical_weight=w_lex,
-            use_reranker=use_rerank,
+            use_reranker=use_reranker,
         )
-        for name, strategy, w_vec, w_lex, use_rerank in configs
+        for label, search_mode, strategy, use_reranker in configs
     ]
 
 
 def format_markdown_table(reports: list[EvaluationReport]) -> str:
+    categories = sorted(reports[0].by_category_r1.keys()) if reports else []
+    cat_headers = " | ".join(f"R@1 ({cat})" for cat in categories)
+    cat_sep = "|".join("---:" for _ in categories)
+
     header = (
-        "| Modo | Recall@1 | Recall@3 | Recall@5 | MRR@5 | NDCG@5 | p50 (ms) | p95 (ms) |\n"
-        "|---|---:|---:|---:|---:|---:|---:|---:|"
+        f"| Modo | Recall@1 | Recall@3 | Recall@5 | MRR@5 | NDCG@5 | "
+        f"{cat_headers} | p50 (ms) | p95 (ms) |\n"
+        f"|---|---:|---:|---:|---:|---:|{cat_sep}|---:|---:|"
     )
-    rows = [
-        (
+    rows = []
+    for r in reports:
+        cat_vals = " | ".join(f"{r.by_category_r1.get(cat, 0.0):.3f}" for cat in categories)
+        rows.append(
             f"| {r.mode} | {r.recall_at_1:.3f} | {r.recall_at_3:.3f} | "
             f"{r.recall_at_5:.3f} | {r.mrr_at_5:.3f} | {r.ndcg_at_5:.3f} | "
-            f"{r.p50_ms:.3f} | {r.p95_ms:.3f} |"
+            f"{cat_vals} | {r.p50_ms:.2f} | {r.p95_ms:.2f} |"
         )
-        for r in reports
-    ]
     return "\n".join([header, *rows])
 
 
 def main() -> None:
-    reports = run_benchmark()
+    parser = argparse.ArgumentParser(description="Evaluate RAG retrieval and reranking quality.")
+    parser.add_argument(
+        "--provider",
+        choices=["fastembed", "lexical_hash"],
+        default="fastembed",
+        help="Embedding/reranker provider (default: fastembed multilingual ONNX models).",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=DATASET_PATH,
+        help="Path to JSON benchmark dataset.",
+    )
+    args = parser.parse_args()
+    reports = run_benchmark(dataset_path=args.dataset, provider=args.provider)
     print(format_markdown_table(reports))
 
 

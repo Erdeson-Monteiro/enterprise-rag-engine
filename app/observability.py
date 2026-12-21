@@ -4,6 +4,8 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from threading import RLock
 
+_LATENCY_BUCKETS: tuple[float, ...] = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+
 
 class JsonLogFormatter(logging.Formatter):
     """Structured JSON log formatter for cloud-native observability pipelines."""
@@ -36,13 +38,14 @@ def configure_logging(level: str = "INFO") -> logging.Logger:
 
 
 class MetricsRegistry:
-    """Thread-safe Prometheus exposition registry without external client overhead."""
+    """Thread-safe Prometheus exposition registry with real latency histograms (p50/p95/p99)."""
 
     def __init__(self) -> None:
         self._lock = RLock()
         self._http_requests: dict[tuple[str, str, str], int] = defaultdict(int)
         self._http_duration_sum: dict[tuple[str, str], float] = defaultdict(float)
         self._http_duration_count: dict[tuple[str, str], int] = defaultdict(int)
+        self._http_duration_buckets: dict[tuple[str, str, str], int] = defaultdict(int)
         self._counters: dict[str, int] = defaultdict(int)
 
     def record_http_request(
@@ -52,22 +55,36 @@ class MetricsRegistry:
             self._http_requests[(method, path, str(status_code))] += 1
             self._http_duration_sum[(method, path)] += duration_seconds
             self._http_duration_count[(method, path)] += 1
+            for bound in _LATENCY_BUCKETS:
+                if duration_seconds <= bound:
+                    self._http_duration_buckets[(method, path, str(bound))] += 1
+            self._http_duration_buckets[(method, path, "+Inf")] += 1
 
     def increment(self, name: str, amount: int = 1) -> None:
         with self._lock:
             self._counters[name] += amount
 
-    def render_prometheus(self, indexed_documents: int, cache_hits: int, cache_misses: int) -> str:
+    def render_prometheus(
+        self,
+        *,
+        indexed_documents: int,
+        search_cache_hits: int,
+        search_cache_misses: int,
+        ask_cache_hits: int,
+        ask_cache_misses: int,
+    ) -> str:
         lines: list[str] = [
             "# HELP rag_documents_indexed Current number of indexed document chunks.",
             "# TYPE rag_documents_indexed gauge",
             f"rag_documents_indexed {indexed_documents}",
-            "# HELP rag_cache_hits_total Total semantic cache hits.",
+            "# HELP rag_cache_hits_total Total semantic cache hits by endpoint kind.",
             "# TYPE rag_cache_hits_total counter",
-            f"rag_cache_hits_total {cache_hits}",
-            "# HELP rag_cache_misses_total Total semantic cache misses.",
+            f'rag_cache_hits_total{{kind="search"}} {search_cache_hits}',
+            f'rag_cache_hits_total{{kind="ask"}} {ask_cache_hits}',
+            "# HELP rag_cache_misses_total Total semantic cache misses by endpoint kind.",
             "# TYPE rag_cache_misses_total counter",
-            f"rag_cache_misses_total {cache_misses}",
+            f'rag_cache_misses_total{{kind="search"}} {search_cache_misses}',
+            f'rag_cache_misses_total{{kind="ask"}} {ask_cache_misses}',
         ]
         with self._lock:
             for counter_name in sorted(self._counters):
@@ -82,12 +99,22 @@ class MetricsRegistry:
                     lines.append(f"rag_http_requests_total{{{labels}}} {count}")
 
             if self._http_duration_count:
-                lines.append("# HELP rag_http_request_duration_seconds Total HTTP latency summary.")
-                lines.append("# TYPE rag_http_request_duration_seconds summary")
+                lines.append(
+                    "# HELP rag_http_request_duration_seconds HTTP latency histogram in seconds."
+                )
+                lines.append("# TYPE rag_http_request_duration_seconds histogram")
                 for (method, path), total in sorted(self._http_duration_sum.items()):
                     count = self._http_duration_count[(method, path)]
-                    labels = f'method="{method}",path="{path}"'
-                    lines.append(f"rag_http_request_duration_seconds_sum{{{labels}}} {total:.6f}")
-                    lines.append(f"rag_http_request_duration_seconds_count{{{labels}}} {count}")
+                    base_labels = f'method="{method}",path="{path}"'
+                    for bound in (*[str(b) for b in _LATENCY_BUCKETS], "+Inf"):
+                        val = self._http_duration_buckets[(method, path, bound)]
+                        lbl = f'{base_labels},le="{bound}"'
+                        lines.append(f"rag_http_request_duration_seconds_bucket{{{lbl}}} {val}")
+                    lines.append(
+                        f"rag_http_request_duration_seconds_sum{{{base_labels}}} {total:.6f}"
+                    )
+                    lines.append(
+                        f"rag_http_request_duration_seconds_count{{{base_labels}}} {count}"
+                    )
 
         return "\n".join(lines) + "\n"

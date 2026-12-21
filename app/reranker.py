@@ -1,23 +1,86 @@
 import itertools
-from typing import Protocol
+import math
+import os
+from typing import Any, Protocol
 
+from app.config import Settings
 from app.schemas import ScoreBreakdown, SearchResult
 from app.text import normalize_text, tokenize
 
 
 class Reranker(Protocol):
+    @property
+    def provider_name(self) -> str: ...
+
     def rerank(
         self, query: str, candidates: list[SearchResult], top_k: int
     ) -> list[SearchResult]: ...
 
 
-class LexicalCrossReranker:
-    """Fast, deterministic cross-feature reranker for precision refinement.
+class FastEmbedCrossEncoderReranker:
+    """Real multilingual neural Cross-Encoder reranker via FastEmbed (ONNX Runtime)."""
 
-    Combines base hybrid score with query token coverage, bigram order overlap,
-    exact phrase matching, and term proximity—serving as a zero-latency default
-    behind the same Protocol as a neural Cross-Encoder.
-    """
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-reranker-v2-m3-int8",
+        cache_dir: str | None = None,
+        model: Any | None = None,
+    ) -> None:
+        self._model_name = model_name
+        if model is not None:
+            self._model = model
+        else:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+            resolved_cache = cache_dir or os.getenv("FASTEMBED_CACHE_DIR")
+            self._model = TextCrossEncoder(model_name=model_name, cache_dir=resolved_cache)
+
+    @property
+    def provider_name(self) -> str:
+        return f"fastembed:{self._model_name}"
+
+    def rerank(self, query: str, candidates: list[SearchResult], top_k: int) -> list[SearchResult]:
+        if not candidates:
+            return []
+
+        texts = [candidate.text for candidate in candidates]
+        raw_logits = [float(score) for score in self._model.rerank(query, texts)]
+
+        reranked: list[SearchResult] = []
+        for candidate, logit in zip(candidates, raw_logits, strict=True):
+            calibrated = round(_sigmoid(logit), 6)
+            breakdown = (
+                ScoreBreakdown(
+                    vector=candidate.scores.vector,
+                    lexical=candidate.scores.lexical,
+                    fused=candidate.scores.fused,
+                    rerank=calibrated,
+                )
+                if candidate.scores is not None
+                else ScoreBreakdown(
+                    vector=0.0, lexical=0.0, fused=candidate.score, rerank=calibrated
+                )
+            )
+            reranked.append(
+                SearchResult(
+                    id=candidate.id,
+                    text=candidate.text,
+                    score=calibrated,
+                    metadata=candidate.metadata,
+                    scores=breakdown,
+                )
+            )
+
+        reranked.sort(key=lambda item: item.score, reverse=True)
+        return reranked[:top_k]
+
+
+class LexicalCrossReranker:
+    """Deterministic lexical cross-feature reranker for offline unit tests and CPU-minimal runs."""
+
+    @property
+    def provider_name(self) -> str:
+        return "lexical"
 
     def rerank(self, query: str, candidates: list[SearchResult], top_k: int) -> list[SearchResult]:
         if not candidates:
@@ -77,8 +140,15 @@ class LexicalCrossReranker:
         return reranked[:top_k]
 
 
+def _sigmoid(value: float) -> float:
+    if value >= 0:
+        exp_neg = math.exp(-min(value, 60.0))
+        return 1.0 / (1.0 + exp_neg)
+    exp_pos = math.exp(max(value, -60.0))
+    return exp_pos / (1.0 + exp_pos)
+
+
 def _term_proximity_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
-    """Score how tightly matched query terms appear together in the document."""
     if len(query_tokens) < 2 or not doc_tokens:
         return 0.0
     target_set = set(query_tokens)
@@ -86,7 +156,6 @@ def _term_proximity_score(query_tokens: list[str], doc_tokens: list[str]) -> flo
     if len(positions) < 2:
         return 0.0
 
-    # Find smallest span covering at least 2 distinct query tokens
     best_span: int | None = None
     for i in range(len(positions) - 1):
         left_tok = doc_tokens[positions[i]]
@@ -99,3 +168,14 @@ def _term_proximity_score(query_tokens: list[str], doc_tokens: list[str]) -> flo
     if best_span is None:
         return 0.0
     return 1.0 / float(best_span)
+
+
+def build_reranker(settings: Settings) -> Reranker | None:
+    if settings.reranker_provider == "none":
+        return None
+    if settings.reranker_provider == "fastembed":
+        return FastEmbedCrossEncoderReranker(
+            model_name=settings.fastembed_reranker_model,
+            cache_dir=settings.fastembed_cache_dir,
+        )
+    return LexicalCrossReranker()

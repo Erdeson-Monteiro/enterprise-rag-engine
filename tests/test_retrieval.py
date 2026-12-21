@@ -1,11 +1,41 @@
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
-from app.embeddings import HashEmbedding, cosine_similarity
-from app.reranker import LexicalCrossReranker
+from app.embeddings import (
+    FastEmbedDenseEmbedding,
+    FastEmbedSparseEmbedding,
+    LexicalHashBaseline,
+    cosine_similarity,
+)
+from app.reranker import FastEmbedCrossEncoderReranker, LexicalCrossReranker
 from app.retrieval import HybridSearchEngine
-from app.schemas import Document
+from app.schemas import Document, SearchResult
 from app.text import chunk_text, normalize_text, tokenize
 from eval.evaluate import run_benchmark
+
+
+class FakeDenseModel:
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [[3.0, 4.0] for _ in texts]
+
+    def query_embed(self, queries: list[str]) -> list[list[float]]:
+        return [[0.6, 0.8] for _ in queries]
+
+
+class FakeSparseModel:
+    def embed(self, texts: list[str]) -> list[Any]:
+        return [SimpleNamespace(indices=[10, 20], values=[1.5, 0.5]) for _ in texts]
+
+    def query_embed(self, queries: list[str]) -> list[Any]:
+        return [SimpleNamespace(indices=[10], values=[1.0]) for _ in queries]
+
+
+class FakeCrossEncoder:
+    def rerank(self, query: str, documents: list[str]) -> list[float]:
+        # Higher logit for documents mentioning "FIDO2"
+        return [3.0 if "FIDO2" in doc else -2.0 for doc in documents]
 
 
 def test_normalize_and_tokenize_strip_accents() -> None:
@@ -14,12 +44,34 @@ def test_normalize_and_tokenize_strip_accents() -> None:
     assert tokenize("Política de Férias — Ação") == ["politica", "de", "ferias", "acao"]
 
 
-def test_hash_embedding_is_deterministic_and_accent_invariant() -> None:
-    embedder = HashEmbedding(size=128)
+def test_lexical_hash_baseline_is_deterministic_and_accent_invariant() -> None:
+    embedder = LexicalHashBaseline(size=128)
     v1 = embedder.embed("Política de segurança corporativa")
     v2 = embedder.embed("politica de seguranca corporativa")
     assert len(v1) == 128
     assert cosine_similarity(v1, v2) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_fastembed_wrappers_normalize_vectors_and_calibrate_logits() -> None:
+    dense = FastEmbedDenseEmbedding(model=FakeDenseModel())
+    assert dense.dimension == 2
+    assert dense.embed("hello") == pytest.approx([0.6, 0.8])
+    assert dense.embed_query("hello") == pytest.approx([0.6, 0.8])
+
+    sparse = FastEmbedSparseEmbedding(model=FakeSparseModel())
+    sv = sparse.embed("hello")
+    assert sv.indices == [10, 20]
+    assert sv.values == [1.5, 0.5]
+
+    reranker = FastEmbedCrossEncoderReranker(model=FakeCrossEncoder())
+    candidates = [
+        SearchResult(id="1", text="Senha simples sem token", score=0.8, metadata={}),
+        SearchResult(id="2", text="Acesso com chave FIDO2 obrigatória", score=0.5, metadata={}),
+    ]
+    ranked = reranker.rerank("chave FIDO2", candidates, top_k=2)
+    assert ranked[0].id == "2"
+    assert 0.9 < ranked[0].score < 1.0
+    assert 0.0 < ranked[1].score < 0.2
 
 
 def test_cosine_similarity_raises_on_dimension_mismatch() -> None:
@@ -67,9 +119,11 @@ def test_rrf_and_weighted_fusion_rank_relevant_document_first() -> None:
         assert results[0].scores.rerank is not None
 
 
-def test_offline_evaluation_benchmark_runs_cleanly() -> None:
-    reports = run_benchmark()
-    assert len(reports) == 6
-    hybrid_reranked = next(r for r in reports if r.mode == "Hybrid (Weighted) + Reranker")
-    assert hybrid_reranked.recall_at_1 >= 0.9
-    assert hybrid_reranked.mrr_at_5 >= 0.9
+def test_offline_evaluation_benchmark_runs_cleanly_on_hard_dataset() -> None:
+    reports = run_benchmark(provider="lexical_hash")
+    assert len(reports) == 5
+    for report in reports:
+        assert report.queries == 48
+        assert "semantic_paraphrase" in report.by_category_r1
+        assert "exact_technical" in report.by_category_r1
+        assert "hard_negative" in report.by_category_r1

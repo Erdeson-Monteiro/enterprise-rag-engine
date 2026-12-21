@@ -1,71 +1,83 @@
 # Arquitetura e Decisões Técnicas (ADRs)
 
-Este documento descreve a arquitetura real implementada no **Enterprise RAG Engine**, os contratos entre camadas e os trade-offs adotados para conciliar execução local simples com operação em produção.
+Este documento detalha a arquitetura implementada no **Enterprise RAG Engine**, como cada componente escala fora de memória local e os trade-offs explícitos do desenho atual.
 
 ---
 
-## Visão geral de alto nível
+## Visão geral da arquitetura
 
 ```mermaid
 flowchart TD
-    Client["Client / App"] --> MW["FastAPI Middleware\n(Request-ID, Sliding-Window Rate Limit, JSON Logs, Prometheus Metrics)"]
+    Client["Client / App"] --> MW["FastAPI Middleware\n(Request-ID, Distributed Rate Limit, JSON Logs, Prometheus Histograms)"]
     MW --> Auth["Optional X-API-Key Auth\n(constant-time compare)"]
-    Auth --> Endpoints{"REST API"}
+    Auth --> Routes{"REST / SSE API"}
 
-    Endpoints -->|POST /documents| Chunker["Sentence-aware Chunker\n(optional)"]
-    Chunker --> Emb["Embedder Protocol\n(Hash | OpenAI | Ollama)"]
-    Emb --> VStore["VectorStore Protocol\n(InMemory | Qdrant)"]
-    Chunker --> BM25["BM25Okapi Lexical Index\n(accent-normalized)"]
-    Chunker -->|invalidate| Cache
+    Routes -->|POST /documents & /documents/upload| Ingest["PDF / Markdown / TXT Parser\n+ Sentence-aware Chunker"]
+    Ingest --> AtomicDel["Atomic delete_by_parent(parent_id)\n(prevents orphan chunks)"]
+    AtomicDel --> DenseEmb["Dense Embedder\n(FastEmbed PT-BR ONNX | OpenAI | Ollama)"]
+    AtomicDel --> SparseEmb["Sparse Embedder\n(Qdrant/bm25 Portuguese)"]
+    DenseEmb --> Qdrant["Qdrant Vector Store\nNamed dense (COSINE) + sparse (Modifier.IDF)\nServer-side Prefetch + RRF"]
+    SparseEmb --> Qdrant
+    AtomicDel -->|invalidate| Cache
 
-    Endpoints -->|POST /search & POST /ask| Cache["SemanticCache\n(InMemory LRU+TTL | Redis)\nFilter-scoped cosine lookup"]
-    Cache -->|Hit| FastResp["Fast Response\n(cache_hit=true)"]
-    Cache -->|Miss| Hybrid["HybridSearchEngine\n(Vector + BM25 + Weighted/RRF)"]
-    Hybrid --> VStore
-    Hybrid --> BM25
-    Hybrid --> Rerank["Reranker Protocol\n(LexicalCrossReranker)"]
+    Routes -->|POST /search| Cache["RediSearch HNSW Semantic Cache\nSingle O(log N) FT.SEARCH KNN 1\nTAG-scoped by (filter_sig, cache_kind)"]
+    Cache -->|Hit| FastSearch["SearchResponse\n(cache_hit=true)"]
+    Cache -->|Miss| Qdrant
+    Qdrant --> Rerank["Cross-Encoder Reranker\n(BAAI/bge-reranker-v2-m3-int8)"]
     Rerank -->|store top-100| Cache
-    Rerank -->|/search| SearchResp["Ranked SearchResponse\n(with ScoreBreakdown)"]
-    Rerank -->|/ask| LLM["LLMProvider Protocol\n(Extractive | OpenAI | Ollama)"]
-    LLM --> AskResp["Grounded AskResponse\n(answer + citations + sources)"]
+    Rerank --> SearchOut["SearchResponse + ScoreBreakdown"]
+
+    Routes -->|POST /ask & /ask/stream| AskCache{"RediSearch Answer Cache\ncache_kind='ask'"}
+    AskCache -->|Hit| FastAsk["AskResponse\n(cache_hit=true, llm_called=false)"]
+    AskCache -->|Miss| Qdrant
+    Rerank --> LLM["LLMProvider\n(Extractive | OpenAI | Ollama + SSE)"]
+    LLM -->|store answer| AskCache
+    LLM --> AskOut["AskResponse / SSE Stream + Citations"]
 ```
 
 ---
 
 ## Fronteiras e Injeção de Dependência
 
-Cada infraestrutura crítica é isolada por um `Protocol` tipado e selecionada por variáveis de ambiente:
+Todos os recursos externos e modelos ficam atrás de `Protocol` tipados e são inicializados no `lifespan` do FastAPI (sem I/O de rede no tempo de `import`):
 
-| Camada | Protocol | Implementação Local / Teste | Implementação Produção |
+| Camada | Protocol | Padrão de Execução (Docker / Local) | Baseline para Testes Unitários |
 |---|---|---|---|
-| Embeddings | `Embedder` (`app/embeddings.py`) | `HashEmbedding` (signed feature hashing: unigrams + bigrams + char 4-grams) | `OpenAIEmbedding` / `OllamaEmbedding` |
-| Vector Store | `VectorStore` (`app/stores.py`) | `InMemoryVectorStore` | `QdrantVectorStore` (UUIDv5 determinístico + filtros nativos) |
-| Cache Semântico | `CacheBackend` (`app/cache.py`) | `InMemoryCacheBackend` (LRU + TTL) | `RedisCacheBackend` (chaves por namespace + TTL `EX`) |
-| Reranking | `Reranker` (`app/reranker.py`) | `LexicalCrossReranker` | Substituível por Cross-Encoder neural sem alterar a API |
-| Geração RAG | `LLMProvider` (`app/generation.py`) | `ExtractiveLLMProvider` (determinístico com citações `[n]`) | `OpenAILLMProvider` / `OllamaLLMProvider` |
+| Dense Embeddings | `Embedder` | `FastEmbedDenseEmbedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384d) ou `OpenAI` / `Ollama` | `LexicalHashBaseline` (léxico determinístico) |
+| Sparse Embeddings | `SparseEmbedder` | `FastEmbedSparseEmbedding` (`Qdrant/bm25`, stemmer português) | `LexicalSparseBaseline` |
+| Vector Store | `VectorStore` | `QdrantVectorStore` (Dense + Sparse + `Modifier.IDF` + `Prefetch/RRF` no servidor) | `InMemoryVectorStore` |
+| Reranker | `Reranker` | `FastEmbedCrossEncoderReranker` (`BAAI/bge-reranker-v2-m3-int8`) | `LexicalCrossReranker` |
+| Semantic Cache | `CacheBackend` | `RedisVectorCacheBackend` (RediSearch HNSW `FT.SEARCH KNN 1`) | `InMemoryCacheBackend` (LRU + TTL) |
+| Rate Limiter | `RateLimiter` | `RedisRateLimiter` (Sorted Set sliding window) | `InMemoryRateLimiter` (com eviction) |
+| Generation | `LLMProvider` | `OpenAILLMProvider` / `OllamaLLMProvider` / `ExtractiveLLMProvider` | `ExtractiveLLMProvider` |
 
 ---
 
-## Principais Decisões Arquiteturais (ADRs)
+## Decisões Arquiteturais (ADRs)
 
-### ADR-01: Normalização multilíngue única entre embeddings, BM25 e reranker
-Todos os componentes compartilham `app/text.py` (`NFKD` + remoção de acentos + `casefold`). Isso garante que consultas em português sem acento (ex.: `"seguranca"`) mantenham a mesma representação lexical e vetorial que documentos acentuados (`"segurança"`), evitando cache misses e perda de recall.
+### ADR-01: Busca híbrida 100% no servidor Qdrant (zero BM25 em RAM)
+Em arquiteturas multi-worker (`uvicorn --workers N`) ou multi-réplica (Kubernetes), manter `rank-bm25` na memória do processo Python causa divergência de índices entre réplicas e exige `scroll` completo do banco na inicialização. Por isso, o `QdrantVectorStore` armazena dois vetores nomeados por ponto:
+- `dense`: embeddings neurais multilíngues com distância cosseno (HNSW);
+- `sparse`: vetores esparsos `Qdrant/bm25` com `Modifier.IDF` calculado nativamente no servidor Qdrant.
 
-### ADR-02: Cache semântico escopado por filtros + cache de `top_k=100`
-- **Isolamento por filtro:** o cache agrupa entradas pela assinatura canônica de `(filters, use_reranker)`. Uma busca restrita ao departamento `hr` nunca contamina resultados do departamento `it`.
-- **Cache amplo (`top_k=100`):** uma busca inicial com `top_k=2` armazena o ranking completo no cache; chamadas equivalentes posteriores pedindo `top_k=10` recebem cache hit imediato sem precisar reconsultar o mecanismo de busca.
-- **Invalidação segura:** qualquer `POST /documents` ou `DELETE /documents/{id}` invalida o cache automaticamente para impedir resultados obsoletos.
+A fusão RRF ocorre em uma única chamada RPC (`query_points` com `prefetch` + `FusionQuery(Fusion.RRF)`), e nenhuma trava (`RLock`) envolve chamadas de rede ou inferência de modelo.
 
-### ADR-03: Mapeamento determinístico de IDs no Qdrant
-O Qdrant exige IDs inteiros ou UUIDs nos pontos. Para aceitar qualquer `document.id` de negócio (ex.: `policy-mfa-1`, `handbook:chunk-0`), o `QdrantVectorStore` gera um `UUIDv5` determinístico a partir do `document.id` e preserva o identificador original no payload (`doc_id`). Isso mantém `upsert`, `get` e `delete` idempotentes.
+### ADR-02: Cache semântico O(log N) com RediSearch HNSW + cache de resposta no `/ask`
+Iterar chaves com `SCAN + GET` no Redis degrada linearmente (`O(N)` round-trips). O `RedisVectorCacheBackend` mantém um índice HNSW (`FT.CREATE ... VECTOR HNSW`) com campos `TAG` para `filter_sig` e `cache_kind` (`search` ou `ask`), resolvendo consultas por similaridade em **uma única chamada `FT.SEARCH KNN 1`** com expiração nativa via `EXPIRE`.
 
-### ADR-04: Fusão híbrida configurável (Weighted e RRF) + Explainability
-- **Weighted:** combina similaridade vetorial e BM25 normalizado (`0.65 / 0.35` por padrão).
-- **RRF (Reciprocal Rank Fusion):** insensível à escala dos scores brutos, ideal quando embeddings densos de produção têm distribuição diferente do BM25.
-- Cada `SearchResult` expõe `scores: { vector, lexical, fused, rerank }` para depuração e auditoria de relevância.
+No endpoint `/ask`, o cache armazena a resposta final gerada (`cache_kind="ask"`). Quando ocorre hit semântico, a resposta com citações retorna diretamente com `llm_called=false`, economizando custo real de tokens e latência de inferência.
 
-### ADR-05: Segurança e observabilidade de primeira classe
-- `X-Request-ID` sanitizado contra log/header injection e propagado em todas as respostas e logs JSON estruturados.
-- Rate limiting por janela deslizante por IP com cabeçalhos padrão (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`) e bypass para `/health` e `/metrics`.
-- Autenticação opcional via `X-API-Key` comparada em tempo constante (`hmac.compare_digest`).
-- Métricas Prometheus nativas em `/metrics` sem dependências pesadas adicionais.
+### ADR-03: Ciclo de vida atômico de chunks (`parent_id`)
+Todo ponto gravado no Qdrant armazena `doc_id` e `parent_id` com índices de payload (`KEYWORD`).
+- Ao reindexar um documento (`POST /documents` ou `POST /documents/upload`), `delete_by_parent(doc.id)` remove todos os chunks anteriores daquele documento antes de gravar os novos — eliminando chunks órfãos quando um documento encolhe.
+- `DELETE /documents/{id}` usa filtro `should=[doc_id == id, parent_id == id]`, permitindo apagar tanto um chunk específico (`manual:chunk-0`) quanto o documento completo (`manual`) em uma operação atômica.
+
+### ADR-04: Rate limiting distribuído, proxies reversos e histogramas Prometheus
+- O `RedisRateLimiter` usa Sorted Sets (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `PEXPIRE`), garantindo a mesma janela deslizante entre todas as réplicas.
+- `TRUST_PROXY_HEADERS=true` lê o IP original do cabeçalho `X-Forwarded-For` atrás de load balancers/reverse proxies.
+- `/metrics` expõe histogramas completos (`rag_http_request_duration_seconds_bucket`) compatíveis com `histogram_quantile(0.95, ...)` no Prometheus/Grafana.
+
+### ADR-05: Trade-offs conhecidos
+- **First-boot dos modelos ONNX:** o primeiro start com `EMBEDDING_PROVIDER=fastembed` e `RERANKER_PROVIDER=fastembed` baixa os pesos quantizados (~800 MB no total) para o volume `fastembed_cache`; reinícios subsequentes carregam direto do disco.
+- **Invalidação de cache na escrita:** `POST /documents` e `DELETE /documents/{id}` limpam o índice de cache (`FT.DROPINDEX ... DD` + recriação) para priorizar frescor imediato dos dados sobre taxa de hit em cenários de escrita intensa.
+- **Execução síncrona em threadpool FastAPI:** endpoints `def` rodam no threadpool do AnyIO sem bloquear o event loop, mantendo clientes `qdrant-client`, `redis-py` e `fastembed` (CPU-bound ONNX) simples e previsíveis.
