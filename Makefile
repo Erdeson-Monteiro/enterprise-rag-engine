@@ -1,4 +1,4 @@
-.PHONY: install format lint test check run
+.PHONY: install format lint typecheck test eval check run docker-up docker-down
 
 install:
 	python -m pip install -e ".[dev]"
@@ -8,11 +8,24 @@ format:
 
 lint:
 	ruff check .
+	ruff format --check .
+
+typecheck:
+	mypy app
 
 test:
-	pytest -q
+	pytest --cov=app --cov-report=term-missing --cov-fail-under=85
 
-check: lint test
+eval:
+	python -m eval.evaluate
+
+check: lint typecheck test eval
 
 run:
 	uvicorn app.main:app --reload
+
+docker-up:
+	docker compose up -d --build
+
+docker-down:
+	docker compose down
