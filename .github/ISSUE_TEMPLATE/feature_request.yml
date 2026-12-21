@@ -1,0 +1,22 @@
+name: Feature request
+description: Sugira uma melhoria ou nova integração
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Qual problema essa melhoria resolve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposta de solução
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impacto em performance, compatibilidade ou segurança
+    validations:
+      required: false
