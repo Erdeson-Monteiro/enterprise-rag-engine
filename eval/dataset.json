@@ -1,0 +1,114 @@
+{
+  "documents": [
+    {
+      "id": "sec-mfa",
+      "text": "A política de segurança corporativa exige autenticação multifator (MFA) obrigatória com token FIDO2 ou app autenticador para acesso à VPN, cloud AWS e repositórios críticos.",
+      "metadata": {"department": "security", "type": "policy"}
+    },
+    {
+      "id": "sec-lgpd",
+      "text": "Conformidade com a LGPD exige anonimização de dados pessoais sensíveis (PII) em logs de aplicação, retenção máxima de 90 dias e consentimento auditável do titular.",
+      "metadata": {"department": "legal", "type": "compliance"}
+    },
+    {
+      "id": "hr-vacations",
+      "text": "O manual de férias do RH determina que o colaborador deve solicitar descanso anual com 30 dias de antecedência no portal interno, podendo fracionar em até três períodos.",
+      "metadata": {"department": "hr", "type": "handbook"}
+    },
+    {
+      "id": "hr-onboarding",
+      "text": "No onboarding de engenharia, novos desenvolvedores recebem notebook criptografado, acesso SSO, treinamento de arquitetura segura e um buddy técnico durante as primeiras quatro semanas.",
+      "metadata": {"department": "hr", "type": "onboarding"}
+    },
+    {
+      "id": "sre-incident",
+      "text": "Runbook de incidentes SEV1: abrir sala de crise em até 5 minutos, designar Incident Commander, publicar atualização de status a cada 15 minutos e concluir post-mortem sem culpa em 48 horas.",
+      "metadata": {"department": "sre", "type": "runbook"}
+    },
+    {
+      "id": "sre-backup",
+      "text": "A estratégia de disaster recovery executa snapshots horários do Qdrant e replicação cross-region com RPO de 15 minutos e RTO máximo de 30 minutos.",
+      "metadata": {"department": "sre", "type": "architecture"}
+    },
+    {
+      "id": "arch-hybrid",
+      "text": "A busca híbrida combina similaridade vetorial cosseno com ranking lexical BM25 e Reciprocal Rank Fusion (RRF), reduzindo falsos negativos em siglas técnicas e termos raros.",
+      "metadata": {"department": "engineering", "type": "architecture"}
+    },
+    {
+      "id": "arch-cache",
+      "text": "O cache semântico em Redis armazena embeddings de consultas anteriores com TTL configurável e threshold de similaridade 0.92 para cortar custos de API de LLM e baixar a latência p95.",
+      "metadata": {"department": "engineering", "type": "architecture"}
+    },
+    {
+      "id": "arch-ratelimit",
+      "text": "O gateway da API aplica rate limiting por janela deslizante de 120 requisições por minuto por cliente, retornando HTTP 429 com cabeçalho Retry-After quando o limite é excedido.",
+      "metadata": {"department": "engineering", "type": "security"}
+    },
+    {
+      "id": "ops-metrics",
+      "text": "A observabilidade expõe métricas no formato Prometheus em /metrics com contagem de cache hits, latência HTTP por rota e logs estruturados em JSON correlacionados por X-Request-ID.",
+      "metadata": {"department": "sre", "type": "observability"}
+    },
+    {
+      "id": "ops-cicd",
+      "text": "O pipeline de CI/CD no GitHub Actions executa Ruff lint e formatação, checagem estática Mypy, testes Pytest com cobertura mínima de 85% e validação de build da imagem Docker.",
+      "metadata": {"department": "engineering", "type": "devops"}
+    },
+    {
+      "id": "finops-llm",
+      "text": "Diretrizes de FinOps para IA generativa recomendam usar chunking semântico de 500 caracteres, filtrar contexto por metadados e rotear consultas simples para modelos compactos ou Ollama local.",
+      "metadata": {"department": "finops", "type": "guideline"}
+    }
+  ],
+  "queries": [
+    {
+      "query": "autenticacao multifator acesso VPN e repositorios",
+      "relevant_ids": ["sec-mfa"]
+    },
+    {
+      "query": "retencao de logs e anonimizacao PII conformidade LGPD",
+      "relevant_ids": ["sec-lgpd"]
+    },
+    {
+      "query": "como solicitar ferias com antecedencia no RH",
+      "relevant_ids": ["hr-vacations"]
+    },
+    {
+      "query": "onboarding novos desenvolvedores notebook criptografado SSO",
+      "relevant_ids": ["hr-onboarding"]
+    },
+    {
+      "query": "procedimento incidente SEV1 post mortem sala de crise",
+      "relevant_ids": ["sre-incident"]
+    },
+    {
+      "query": "disaster recovery RPO RTO snapshots Qdrant",
+      "relevant_ids": ["sre-backup"]
+    },
+    {
+      "query": "busca hibrida BM25 e Reciprocal Rank Fusion siglas",
+      "relevant_ids": ["arch-hybrid"]
+    },
+    {
+      "query": "cache semantico Redis TTL reduzir custos LLM",
+      "relevant_ids": ["arch-cache"]
+    },
+    {
+      "query": "HTTP 429 Retry-After janela deslizante rate limiting",
+      "relevant_ids": ["arch-ratelimit"]
+    },
+    {
+      "query": "metricas Prometheus /metrics logs JSON X-Request-ID",
+      "relevant_ids": ["ops-metrics"]
+    },
+    {
+      "query": "GitHub Actions Ruff Mypy Pytest cobertura Docker",
+      "relevant_ids": ["ops-cicd"]
+    },
+    {
+      "query": "FinOps chunking 500 caracteres modelos Ollama local",
+      "relevant_ids": ["finops-llm"]
+    }
+  ]
+}
