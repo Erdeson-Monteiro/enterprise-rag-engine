@@ -29,4 +29,10 @@ body:
     id: environment
     attributes:
       label: Ambiente
-      placeholder: "Python 3.11 / Docker Compose / Qdrant + Redis"
+      placeholder: "Python 3.13 / Docker Compose / LLM_PROVIDER=ollama"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Busque pelo id que vem no cabeçalho `X-Request-ID` da resposta. Remova dados sensíveis.
+      render: json

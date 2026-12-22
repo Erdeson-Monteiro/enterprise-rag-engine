@@ -1,83 +1,123 @@
-# Arquitetura e Decisões Técnicas (ADRs)
+# Arquitetura
 
-Este documento detalha a arquitetura implementada no **Enterprise RAG Engine**, como cada componente escala fora de memória local e os trade-offs explícitos do desenho atual.
+Este documento explica como o projeto está organizado, por que cada escolha foi feita e o que ela custa. Para instalar e usar, veja o [README](../README.md).
 
----
+## Módulos
 
-## Visão geral da arquitetura
+| Módulo | Responsabilidade |
+|---|---|
+| [main.py](../app/main.py) | Monta a aplicação, define as rotas e traduz erros para HTTP |
+| [middleware.py](../app/middleware.py) | Id da requisição, limite de tamanho, limite de requisições, métricas e log de acesso |
+| [pipeline.py](../app/pipeline.py) | Fluxo de `/search`, `/ask` e `/ask/stream`: cache, busca, corte de relevância e LLM |
+| [retrieval.py](../app/retrieval.py) | Transforma documentos em trechos indexados e perguntas em trechos ordenados |
+| [stores.py](../app/stores.py) | Qdrant: gravação, filtros, busca híbrida e verificação da coleção |
+| [embeddings.py](../app/embeddings.py), [reranker.py](../app/reranker.py), [generation.py](../app/generation.py) | Modelos locais, OpenAI e Ollama |
+| [cache.py](../app/cache.py), [query_guard.py](../app/query_guard.py) | Cache semântico e a verificação léxica que confirma cada acerto |
+| [security.py](../app/security.py) | Chave de API, limite de requisições e IP do cliente |
+| [resilience.py](../app/resilience.py), [http_client.py](../app/http_client.py), [redis_client.py](../app/redis_client.py) | Erros de dependência, disjuntor, novas tentativas e tempos limite |
+| [config.py](../app/config.py), [schemas.py](../app/schemas.py) | Variáveis de ambiente e contratos da API |
 
-```mermaid
-flowchart TD
-    Client["Client / App"] --> MW["FastAPI Middleware\n(Request-ID, Distributed Rate Limit, JSON Logs, Prometheus Histograms)"]
-    MW --> Auth["Optional X-API-Key Auth\n(constant-time compare)"]
-    Auth --> Routes{"REST / SSE API"}
+Embeddings, reranker, LLM, armazenamento, cache e limitador são interfaces `Protocol`. `create_app` aceita qualquer uma delas pronta, e é assim que os testes injetam falhas.
 
-    Routes -->|POST /documents & /documents/upload| Ingest["PDF / Markdown / TXT Parser\n+ Sentence-aware Chunker"]
-    Ingest --> AtomicDel["Atomic delete_by_parent(parent_id)\n(prevents orphan chunks)"]
-    AtomicDel --> DenseEmb["Dense Embedder\n(FastEmbed PT-BR ONNX | OpenAI | Ollama)"]
-    AtomicDel --> SparseEmb["Sparse Embedder\n(Qdrant/bm25 Portuguese)"]
-    DenseEmb --> Qdrant["Qdrant Vector Store\nNamed dense (COSINE) + sparse (Modifier.IDF)\nServer-side Prefetch + RRF"]
-    SparseEmb --> Qdrant
-    AtomicDel -->|invalidate| Cache
+## O caminho de uma pergunta
 
-    Routes -->|POST /search| Cache["RediSearch HNSW Semantic Cache\nSingle O(log N) FT.SEARCH KNN 1\nTAG-scoped by (filter_sig, cache_kind)"]
-    Cache -->|Hit| FastSearch["SearchResponse\n(cache_hit=true)"]
-    Cache -->|Miss| Qdrant
-    Qdrant --> Rerank["Cross-Encoder Reranker\n(BAAI/bge-reranker-v2-m3-int8)"]
-    Rerank -->|store top-100| Cache
-    Rerank --> SearchOut["SearchResponse + ScoreBreakdown"]
+1. O middleware atribui um id à requisição e verifica o limite do cliente.
+2. O pipeline lê a versão atual do corpus e calcula o embedding da pergunta uma única vez.
+3. Se o cache tem uma resposta para uma pergunta equivalente, ela é devolvida.
+4. Sem resposta pronta, os trechos vêm do cache de busca ou do Qdrant, que combina os modos denso e BM25.
+5. O cross-encoder dá uma nota a 20 trechos. Os que ficam abaixo de `ASK_MIN_SCORE` são descartados.
+6. Se sobrou algum, o LLM responde citando `[1]`, `[2]`. Se não, a API responde que não encontrou.
+7. A resposta entra no cache com a versão lida no passo 2.
 
-    Routes -->|POST /ask & /ask/stream| AskCache{"RediSearch Answer Cache\ncache_kind='ask'"}
-    AskCache -->|Hit| FastAsk["AskResponse\n(cache_hit=true, llm_called=false)"]
-    AskCache -->|Miss| Qdrant
-    Rerank --> LLM["LLMProvider\n(Extractive | OpenAI | Ollama + SSE)"]
-    LLM -->|store answer| AskCache
-    LLM --> AskOut["AskResponse / SSE Stream + Citations"]
-```
+`/search` para no passo 5 e usa o corte pedido pelo cliente em `min_score`.
 
----
+## Decisões
 
-## Fronteiras e Injeção de Dependência
+### 1. A busca híbrida acontece dentro do Qdrant
 
-Todos os recursos externos e modelos ficam atrás de `Protocol` tipados e são inicializados no `lifespan` do FastAPI (sem I/O de rede no tempo de `import`):
+Cada trecho é um ponto com dois vetores nomeados: `dense` (cosseno) e `sparse` (BM25, com IDF calculado pelo servidor). Uma única chamada traz o ranking fundido por RRF e a nota de cada sinal, usada para explicar o resultado.
 
-| Camada | Protocol | Padrão de Execução (Docker / Local) | Baseline para Testes Unitários |
-|---|---|---|---|
-| Dense Embeddings | `Embedder` | `FastEmbedDenseEmbedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384d) ou `OpenAI` / `Ollama` | `LexicalHashBaseline` (léxico determinístico) |
-| Sparse Embeddings | `SparseEmbedder` | `FastEmbedSparseEmbedding` (`Qdrant/bm25`, stemmer português) | `LexicalSparseBaseline` |
-| Vector Store | `VectorStore` | `QdrantVectorStore` (Dense + Sparse + `Modifier.IDF` + `Prefetch/RRF` no servidor) | `InMemoryVectorStore` |
-| Reranker | `Reranker` | `FastEmbedCrossEncoderReranker` (`BAAI/bge-reranker-v2-m3-int8`) | `LexicalCrossReranker` |
-| Semantic Cache | `CacheBackend` | `RedisVectorCacheBackend` (RediSearch HNSW `FT.SEARCH KNN 1`) | `InMemoryCacheBackend` (LRU + TTL) |
-| Rate Limiter | `RateLimiter` | `RedisRateLimiter` (Sorted Set sliding window) | `InMemoryRateLimiter` (com eviction) |
-| Generation | `LLMProvider` | `OpenAILLMProvider` / `OllamaLLMProvider` / `ExtractiveLLMProvider` | `ExtractiveLLMProvider` |
+**Por quê:** um índice BM25 na memória da API ficaria diferente em cada réplica e teria de ser refeito a cada início.
 
----
+**Custo:** a busca depende do Qdrant. Para desenvolvimento, testes e benchmark, o mesmo código usa o Qdrant embutido do cliente Python, que dá as mesmas notas e só difere na ordem de trechos empatados.
 
-## Decisões Arquiteturais (ADRs)
+Na inicialização, a API confere a dimensão e o nome do modelo gravados na coleção e se recusa a subir se forem outros. Misturar vetores de modelos diferentes não gera erro nenhum, só resultados ruins.
 
-### ADR-01: Busca híbrida 100% no servidor Qdrant (zero BM25 em RAM)
-Em arquiteturas multi-worker (`uvicorn --workers N`) ou multi-réplica (Kubernetes), manter `rank-bm25` na memória do processo Python causa divergência de índices entre réplicas e exige `scroll` completo do banco na inicialização. Por isso, o `QdrantVectorStore` armazena dois vetores nomeados por ponto:
-- `dense`: embeddings neurais multilíngues com distância cosseno (HNSW);
-- `sparse`: vetores esparsos `Qdrant/bm25` com `Modifier.IDF` calculado nativamente no servidor Qdrant.
+### 2. Similaridade não basta para reaproveitar uma resposta
 
-A fusão RRF ocorre em uma única chamada RPC (`query_points` com `prefetch` + `FusionQuery(Fusion.RRF)`), e nenhuma trava (`RLock`) envolve chamadas de rede ou inferência de modelo.
+Embeddings de frases curtas são dominados pela estrutura da frase. "O que significa o erro ERR-5042" e a mesma pergunta com ERR-5048 têm similaridade de 0,99, acima de qualquer limiar utilizável.
 
-### ADR-02: Cache semântico O(log N) com RediSearch HNSW + cache de resposta no `/ask`
-Iterar chaves com `SCAN + GET` no Redis degrada linearmente (`O(N)` round-trips). O `RedisVectorCacheBackend` mantém um índice HNSW (`FT.CREATE ... VECTOR HNSW`) com campos `TAG` para `filter_sig` e `cache_kind` (`search` ou `ask`), resolvendo consultas por similaridade em **uma única chamada `FT.SEARCH KNN 1`** com expiração nativa via `EXPIRE`.
+Por isso, cada candidato do cache passa por uma [verificação léxica](../app/query_guard.py). Ela recusa o reaproveitamento quando as perguntas diferem em números, códigos, siglas, nomes, termos de contraste (mínimo e máximo, acima e abaixo) ou na ordem desses termos. Perguntas com mais de 300 caracteres só reaproveitam texto igual, porque o modelo ignora o fim de entradas longas.
 
-No endpoint `/ask`, o cache armazena a resposta final gerada (`cache_kind="ask"`). Quando ocorre hit semântico, a resposta com citações retorna diretamente com `llm_called=false`, economizando custo real de tokens e latência de inferência.
+**Custo:** alguns reaproveitamentos válidos se perdem, e trocas de verbos comuns ainda passam. Os números estão no [README](../README.md#o-cache-troca-respostas).
 
-### ADR-03: Ciclo de vida atômico de chunks (`parent_id`)
-Todo ponto gravado no Qdrant armazena `doc_id` e `parent_id` com índices de payload (`KEYWORD`).
-- Ao reindexar um documento (`POST /documents` ou `POST /documents/upload`), `delete_by_parent(doc.id)` remove todos os chunks anteriores daquele documento antes de gravar os novos — eliminando chunks órfãos quando um documento encolhe.
-- `DELETE /documents/{id}` usa filtro `should=[doc_id == id, parent_id == id]`, permitindo apagar tanto um chunk específico (`manual:chunk-0`) quanto o documento completo (`manual`) em uma operação atômica.
+### 3. O cache é invalidado por versão
 
-### ADR-04: Rate limiting distribuído, proxies reversos e histogramas Prometheus
-- O `RedisRateLimiter` usa Sorted Sets (`ZREMRANGEBYSCORE` + `ZCARD` + `ZADD` + `PEXPIRE`), garantindo a mesma janela deslizante entre todas as réplicas.
-- `TRUST_PROXY_HEADERS=true` lê o IP original do cabeçalho `X-Forwarded-For` atrás de load balancers/reverse proxies.
-- `/metrics` expõe histogramas completos (`rag_http_request_duration_seconds_bucket`) compatíveis com `histogram_quantile(0.95, ...)` no Prometheus/Grafana.
+Toda entrada pertence a uma versão do corpus, guardada no Redis e comum a todas as réplicas. Uma escrita troca a versão, e as entradas antigas deixam de ser encontradas até expirarem.
 
-### ADR-05: Trade-offs conhecidos
-- **First-boot dos modelos ONNX:** o primeiro start com `EMBEDDING_PROVIDER=fastembed` e `RERANKER_PROVIDER=fastembed` baixa os pesos quantizados (~800 MB no total) para o volume `fastembed_cache`; reinícios subsequentes carregam direto do disco.
-- **Invalidação de cache na escrita:** `POST /documents` e `DELETE /documents/{id}` limpam o índice de cache (`FT.DROPINDEX ... DD` + recriação) para priorizar frescor imediato dos dados sobre taxa de hit em cenários de escrita intensa.
-- **Execução síncrona em threadpool FastAPI:** endpoints `def` rodam no threadpool do AnyIO sem bloquear o event loop, mantendo clientes `qdrant-client`, `redis-py` e `fastembed` (CPU-bound ONNX) simples e previsíveis.
+**Por quê:** apagar as entradas não basta. Uma busca lenta, iniciada antes da atualização, gravaria um resultado velho logo depois da limpeza. Como ela usa a versão lida no início, o que grava fica inacessível.
+
+**Custo:** qualquer escrita invalida o cache inteiro. Em bases que mudam o tempo todo, ele ajuda pouco. Se o Redis estiver inacessível no momento da escrita, a réplica que gravou refaz a invalidação na próxima requisição que atender depois que ele voltar. Até lá, as outras podem servir respostas antigas, no máximo pelo tempo de `SEMANTIC_CACHE_TTL_SECONDS`.
+
+O Redis deve rodar sem persistência. Se ele voltasse de um snapshot antigo, voltariam também a versão anterior do corpus e as respostas já invalidadas.
+
+A chave também inclui filtros, modelos, configuração de fusão e o prompt, para que uma mudança de configuração não reaproveite resultados antigos.
+
+### 4. A versão nova é gravada antes de a antiga ser removida
+
+Ao reindexar um documento, os trechos novos são gravados primeiro e só depois saem os que sobraram da versão anterior.
+
+**Por quê:** na ordem inversa, uma falha no meio apaga o documento.
+
+**Custo:** por um instante, uma busca pode encontrar trechos das duas versões. O mesmo acontece depois de uma falha, até a ingestão ser repetida. Duas atualizações simultâneas do mesmo documento não são serializadas.
+
+### 5. Sem trecho relevante, o LLM não é chamado
+
+A nota do cross-encoder mede relevância absoluta, então um corte fixo faz sentido. As notas de fusão só servem para ordenar; por isso, o corte é ignorado quando o reranker está desligado.
+
+O valor 0,01 é baixo de propósito: é preferível mandar um trecho duvidoso ao LLM, que ainda pode dizer que não sabe, a recusar uma pergunta que tem resposta.
+
+### 6. Só o Qdrant é indispensável
+
+| Fora do ar | O que acontece |
+|---|---|
+| Redis | A busca segue sem cache, cada réplica limita requisições por conta própria e `/health` responde 200 com `degraded` |
+| Qdrant | 503 com `Retry-After`; `/health` responde 503; `/health/live` e `/metrics` seguem funcionando |
+| LLM ou API de embeddings | Até duas novas tentativas em falhas transitórias, depois 503; no streaming, um evento `error`, sem nova tentativa |
+
+Um disjuntor evita que cada requisição espere o tempo limite de um Redis fora do ar: depois de uma falha, ele fica 5 segundos sem ser consultado.
+
+Timeouts de leitura do LLM não são repetidos, já que a chamada pode ter sido processada e cobrada. Uma resposta interrompida no meio nunca entra no cache.
+
+### 7. Rotas síncronas em um pool de threads
+
+Os modelos usam CPU e os clientes de Qdrant e Redis são síncronos. As rotas são funções comuns, que o FastAPI executa em threads, e uma ingestão pesada não trava as demais requisições.
+
+O limitador de requisições tem threads só para ele. Com o pool ocupado por buscas lentas, os excessos continuam sendo recusados na hora.
+
+### 8. O limite de requisições é contado de forma atômica
+
+Cada requisição se registra em um conjunto ordenado do Redis e lê a própria posição na mesma transação. Ler o total e gravar depois deixaria requisições simultâneas passarem do limite.
+
+Atrás de um proxy, o IP do cliente vem do fim de `X-Forwarded-For`, contando `TRUSTED_PROXY_HOPS` posições. O começo do cabeçalho é escrito pelo próprio cliente e pode ser forjado.
+
+## Métricas
+
+| Métrica | O que mostra |
+|---|---|
+| `rag_http_requests_total`, `rag_http_request_duration_seconds` | Tráfego, erros e latência por rota |
+| `rag_stage_duration_seconds` | Tempo em `embed_query`, `retrieve`, `rerank`, `generate` e `embed_documents` |
+| `rag_cache_hits_total`, `rag_cache_misses_total`, `rag_cache_guard_rejections_total` | Aproveitamento do cache e reaproveitamentos recusados pela verificação |
+| `rag_dependency_errors_total` | Falhas de `vector_store`, `cache`, `rate_limiter`, `llm` e `embeddings` |
+| `rag_llm_calls_total`, `rag_llm_calls_saved_total` | Chamadas ao LLM e chamadas evitadas pelo cache |
+| `rag_queries_total`, `rag_unanswered_total` | Perguntas recebidas e perguntas sem trecho relevante |
+| `rag_ingested_documents_total`, `rag_ingested_chunks_total` | Volume de ingestão |
+| `rag_indexed_chunks`, `rag_vector_store_up` | Tamanho da base e disponibilidade do Qdrant |
+
+As rotas aparecem pelo modelo (`/documents/{document_id:path}`), e endereços inexistentes viram `unmatched`. Assim, o número de séries não cresce com o que os clientes inventam.
+
+## Escala
+
+- Cada processo carrega os três modelos e usa cerca de 1,8 GB. Mais réplicas funcionam desde que usem Qdrant e Redis externos; os modos em memória valem para um processo só.
+- O cross-encoder define a vazão: cada busca sem cache ocupa todos os núcleos por cerca de 2 segundos. Reduzir `RERANK_CANDIDATES` é o ajuste de maior efeito.
+- Se os filtros por metadados forem frequentes, liste as chaves em `QDRANT_METADATA_INDEXES` para que o Qdrant crie índices para elas.

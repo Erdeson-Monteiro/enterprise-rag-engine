@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Vulnerabilidade de segurança
+    url: https://github.com/Erdeson-Monteiro/enterprise-rag-engine/security/advisories/new
+    about: Relate em particular, sem abrir uma issue pública.
