@@ -1,120 +1,127 @@
 import json
 import logging
-from collections import defaultdict
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from datetime import UTC, datetime
-from threading import RLock
+from typing import Any
 
-_LATENCY_BUCKETS: tuple[float, ...] = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+from prometheus_client import (
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    disable_created_metrics,
+    generate_latest,
+)
+
+request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
+
+_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_STANDARD_LOG_FIELDS = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
+# Reranking and generation take seconds, so the buckets reach well past the usual web latencies.
+_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+
+disable_created_metrics()  # type: ignore[no-untyped-call]
 
 
 class JsonLogFormatter(logging.Formatter):
-    """Structured JSON log formatter for cloud-native observability pipelines."""
+    """One JSON object per line, with the request id and any `extra` fields."""
 
     def format(self, record: logging.LogRecord) -> str:
-        payload: dict[str, object] = {
-            "timestamp": datetime.now(UTC).isoformat(),
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
         }
-        for key in ("request_id", "method", "path", "status_code", "duration_ms"):
-            value = getattr(record, key, None)
-            if value is not None:
-                payload[key] = value
+        if (request_id := request_id_var.get()) is not None:
+            payload["request_id"] = request_id
+        payload |= {k: v for k, v in vars(record).items() if k not in _STANDARD_LOG_FIELDS}
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False)
+        return json.dumps(payload, ensure_ascii=False, default=str)
 
 
-def configure_logging(level: str = "INFO") -> logging.Logger:
-    logger = logging.getLogger("enterprise_rag_engine")
-    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(JsonLogFormatter())
-        logger.addHandler(handler)
-    logger.propagate = False
-    return logger
+def configure_logging(level: str = "INFO") -> None:
+    """Send application and server logs to stderr as JSON.
+
+    Uvicorn's access log is dropped because the middleware already logs every request.
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonLogFormatter())
+    for name in ("app", "uvicorn"):
+        logger = logging.getLogger(name)
+        logger.handlers = [handler]
+        logger.propagate = False
+        logger.setLevel(level.upper())
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.handlers = []
+    access_logger.propagate = False
 
 
-class MetricsRegistry:
-    """Thread-safe Prometheus exposition registry with real latency histograms (p50/p95/p99)."""
+class Metrics:
+    """Prometheus metrics of one application instance."""
 
     def __init__(self) -> None:
-        self._lock = RLock()
-        self._http_requests: dict[tuple[str, str, str], int] = defaultdict(int)
-        self._http_duration_sum: dict[tuple[str, str], float] = defaultdict(float)
-        self._http_duration_count: dict[tuple[str, str], int] = defaultdict(int)
-        self._http_duration_buckets: dict[tuple[str, str, str], int] = defaultdict(int)
-        self._counters: dict[str, int] = defaultdict(int)
+        self.registry = CollectorRegistry()
+        self.http_requests = Counter(
+            "rag_http_requests",
+            "HTTP requests by route template.",
+            ["method", "path", "status"],
+            registry=self.registry,
+        )
+        self.http_duration = Histogram(
+            "rag_http_request_duration_seconds",
+            "HTTP request duration, including streamed bodies.",
+            ["method", "path"],
+            buckets=_LATENCY_BUCKETS,
+            registry=self.registry,
+        )
+        self.stage_duration = Histogram(
+            "rag_stage_duration_seconds",
+            "Duration of each pipeline stage.",
+            ["stage"],
+            buckets=_LATENCY_BUCKETS,
+            registry=self.registry,
+        )
+        self.cache_hits = self._counter("rag_cache_hits", "Semantic cache hits.", "kind")
+        self.cache_misses = self._counter("rag_cache_misses", "Semantic cache misses.", "kind")
+        self.cache_rejections = self._counter(
+            "rag_cache_guard_rejections",
+            "Similar entries refused because the queries differ in a critical term.",
+            "kind",
+        )
+        self.dependency_errors = self._counter(
+            "rag_dependency_errors", "Failed calls to external dependencies.", "dependency"
+        )
+        self.queries = self._counter("rag_queries", "Queries received.", "endpoint")
+        self.unanswered = self._counter("rag_unanswered", "Questions without relevant sources.")
+        self.llm_calls = self._counter("rag_llm_calls", "Calls to an external LLM.")
+        self.llm_calls_saved = self._counter(
+            "rag_llm_calls_saved", "LLM calls avoided by the answer cache."
+        )
+        self.ingested_documents = self._counter("rag_ingested_documents", "Documents ingested.")
+        self.ingested_chunks = self._counter("rag_ingested_chunks", "Chunks written.")
+        self.indexed_chunks = Gauge(
+            "rag_indexed_chunks", "Chunks stored in the collection.", registry=self.registry
+        )
+        self.vector_store_up = Gauge(
+            "rag_vector_store_up", "Whether the vector store answers.", registry=self.registry
+        )
 
-    def record_http_request(
-        self, method: str, path: str, status_code: int, duration_seconds: float
-    ) -> None:
-        with self._lock:
-            self._http_requests[(method, path, str(status_code))] += 1
-            self._http_duration_sum[(method, path)] += duration_seconds
-            self._http_duration_count[(method, path)] += 1
-            for bound in _LATENCY_BUCKETS:
-                if duration_seconds <= bound:
-                    self._http_duration_buckets[(method, path, str(bound))] += 1
-            self._http_duration_buckets[(method, path, "+Inf")] += 1
+    def stage(self, name: str) -> AbstractContextManager[Any]:
+        return self.stage_duration.labels(stage=name).time()
 
-    def increment(self, name: str, amount: int = 1) -> None:
-        with self._lock:
-            self._counters[name] += amount
+    def render(self) -> bytes:
+        return generate_latest(self.registry)
 
-    def render_prometheus(
-        self,
-        *,
-        indexed_documents: int,
-        search_cache_hits: int,
-        search_cache_misses: int,
-        ask_cache_hits: int,
-        ask_cache_misses: int,
-    ) -> str:
-        lines: list[str] = [
-            "# HELP rag_documents_indexed Current number of indexed document chunks.",
-            "# TYPE rag_documents_indexed gauge",
-            f"rag_documents_indexed {indexed_documents}",
-            "# HELP rag_cache_hits_total Total semantic cache hits by endpoint kind.",
-            "# TYPE rag_cache_hits_total counter",
-            f'rag_cache_hits_total{{kind="search"}} {search_cache_hits}',
-            f'rag_cache_hits_total{{kind="ask"}} {ask_cache_hits}',
-            "# HELP rag_cache_misses_total Total semantic cache misses by endpoint kind.",
-            "# TYPE rag_cache_misses_total counter",
-            f'rag_cache_misses_total{{kind="search"}} {search_cache_misses}',
-            f'rag_cache_misses_total{{kind="ask"}} {ask_cache_misses}',
-        ]
-        with self._lock:
-            for counter_name in sorted(self._counters):
-                lines.append(f"# TYPE {counter_name} counter")
-                lines.append(f"{counter_name} {self._counters[counter_name]}")
+    def _counter(self, name: str, description: str, *labels: str) -> Counter:
+        return Counter(name, description, labels, registry=self.registry)
 
-            if self._http_requests:
-                lines.append("# HELP rag_http_requests_total Total HTTP requests processed.")
-                lines.append("# TYPE rag_http_requests_total counter")
-                for (method, path, status), count in sorted(self._http_requests.items()):
-                    labels = f'method="{method}",path="{path}",status="{status}"'
-                    lines.append(f"rag_http_requests_total{{{labels}}} {count}")
 
-            if self._http_duration_count:
-                lines.append(
-                    "# HELP rag_http_request_duration_seconds HTTP latency histogram in seconds."
-                )
-                lines.append("# TYPE rag_http_request_duration_seconds histogram")
-                for (method, path), total in sorted(self._http_duration_sum.items()):
-                    count = self._http_duration_count[(method, path)]
-                    base_labels = f'method="{method}",path="{path}"'
-                    for bound in (*[str(b) for b in _LATENCY_BUCKETS], "+Inf"):
-                        val = self._http_duration_buckets[(method, path, bound)]
-                        lbl = f'{base_labels},le="{bound}"'
-                        lines.append(f"rag_http_request_duration_seconds_bucket{{{lbl}}} {val}")
-                    lines.append(
-                        f"rag_http_request_duration_seconds_sum{{{base_labels}}} {total:.6f}"
-                    )
-                    lines.append(
-                        f"rag_http_request_duration_seconds_count{{{base_labels}}} {count}"
-                    )
-
-        return "\n".join(lines) + "\n"
+def request_labels(scope: Mapping[str, Any]) -> tuple[str, str]:
+    """Return the method and route template, never raw client input, to bound the series."""
+    method = scope["method"] if scope["method"] in _HTTP_METHODS else "other"
+    route_path = getattr(scope.get("route"), "path", None)
+    return method, route_path if isinstance(route_path, str) else "unmatched"

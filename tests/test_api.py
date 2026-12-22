@@ -1,294 +1,500 @@
-import io
+"""HTTP behavior: contracts, limits, authentication and degraded dependencies."""
+
+import json
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
 
-from app.config import Settings
-from app.main import create_app
+from app import __version__
+from app.cache import RedisCacheBackend, SemanticCache
+from app.embeddings import LexicalHashEmbedding
+from app.schemas import MAX_INGEST_CHARS
+from app.security import RedisRateLimiter
+from app.stores import QdrantVectorStore
+from tests.conftest import ClientFactory
+from tests.doubles import FlakyQdrant, ScriptedLLM, UnreachableRedis, offline_settings
+from tests.test_ingestion import make_pdf
+
+JSON = {"Content-Type": "application/json"}
 
 
-def _make_minimal_pdf() -> bytes:
-    """Build a tiny valid single-page PDF with readable text for upload tests."""
-    writer = PdfWriter()
-    page = writer.add_blank_page(width=300, height=200)
-    # Inject a simple text stream directly onto the blank page
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+def ingest(client: TestClient, **documents: str) -> None:
+    payload = [{"id": key, "text": text} for key, text in documents.items()]
+    assert client.post("/documents", json={"documents": payload}).status_code == 201
 
-    font = DictionaryObject(
-        {
-            NameObject("/Type"): NameObject("/Font"),
-            NameObject("/Subtype"): NameObject("/Type1"),
-            NameObject("/BaseFont"): NameObject("/Helvetica"),
-        }
+
+def upload(client: TestClient, name: str, content: bytes, **form: str) -> Any:
+    return client.post("/documents/upload", files={"file": (name, content)}, data=form)
+
+
+# Documents
+
+
+def test_document_lifecycle(client: TestClient) -> None:
+    long_text = "Sentença do manual de segurança. " * 40
+    document = {"id": "handbook/security.md", "text": long_text, "metadata": {"team": "sec"}}
+
+    created = client.post("/documents", json={"documents": [document]}).json()
+    chunks = created["chunks_created"]
+    assert created == {"ingested": 1, "chunks_created": chunks, "total_chunks": chunks}
+    assert chunks > 2
+
+    whole = client.get("/documents/handbook/security.md").json()
+    assert whole["metadata"] == {"team": "sec"}
+    assert len(whole["chunks"]) == chunks
+    part = client.get("/documents/handbook/security.md:chunk-1").json()
+    assert part["chunks"] == [whole["chunks"][1]]
+    assert part["metadata"]["parent_id"] == "handbook/security.md"
+
+    short = client.post("/documents", json={"documents": [document | {"text": "Nova versão."}]})
+    assert short.json()["total_chunks"] == 1
+    assert client.get("/documents/handbook/security.md:chunk-1").status_code == 404
+
+    deleted = client.delete("/documents/handbook/security.md")
+    assert deleted.json() == {"id": document["id"], "deleted_chunks": 1, "total_chunks": 0}
+    assert client.delete("/documents/handbook/security.md").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "documents",
+    [
+        [],
+        [{"id": "a", "text": "  "}],
+        [{"id": "x" * 129, "text": "texto"}],
+        [{"id": "a:chunk-0", "text": "texto"}],
+        [{"id": "a", "text": "um"}, {"id": "a", "text": "dois"}],
+        [{"id": "a", "text": "texto", "metadata": {'bad"key': "v"}}],
+        [{"id": "a", "text": "texto", "metadata": {"parent_id": "b"}}],
+        [{"id": "a", "text": "texto", "metadata": {"key": "v" * 1001}}],
+        [{"id": "a", "text": "texto", "metadata": {str(i): "v" for i in range(33)}}],
+        [{"id": f"d{i}", "text": "x" * (MAX_INGEST_CHARS // 2 + 1)} for i in range(2)],
+    ],
+    ids=[
+        "empty batch",
+        "blank text",
+        "long id",
+        "reserved id",
+        "duplicate ids",
+        "invalid metadata key",
+        "reserved metadata key",
+        "long metadata value",
+        "too many metadata keys",
+        "too much text",
+    ],
+)
+def test_invalid_documents_are_refused(client: TestClient, documents: list[Any]) -> None:
+    assert client.post("/documents", json={"documents": documents}).status_code == 422
+    assert client.get("/health").json()["indexed_chunks"] == 0
+
+
+def test_long_id_can_be_chunked(client: TestClient) -> None:
+    document_id = "x" * 128
+    ingest(client, **{document_id: "Frase longa o bastante. " * 40})
+
+    assert client.get(f"/documents/{document_id}:chunk-1").status_code == 200
+
+
+def test_upload_extracts_and_indexes_files(client: TestClient) -> None:
+    markdown = upload(
+        client,
+        "runbook.md",
+        b"# SEV1\nAbrir sala de crise.",
+        document_id="sev1",
+        metadata_json='{"team": "sre", "page": 3}',
     )
-    font_ref = writer._add_object(font)
-    page[NameObject("/Resources")] = DictionaryObject(
-        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
-    )
-    stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 20 100 Td (Politica de seguranca MFA corporativa) Tj ET")
-    page[NameObject("/Contents")] = writer._add_object(stream)
-    buffer = io.BytesIO()
-    writer.write(buffer)
-    return buffer.getvalue()
+    pdf = upload(client, "policy.pdf", make_pdf("Politica de MFA"))
 
-
-def test_health_and_prometheus_histograms(client: TestClient) -> None:
-    response = client.get("/health")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "ok"
-    assert body["indexed_documents"] == 0
-    assert body["backends"]["vector_store"] == "memory"
-    assert body["backends"]["embeddings"] == "lexical_hash"
-    assert body["dependencies"] == {"vector_store": True, "cache": True, "rate_limit": True}
-
-    metrics_resp = client.get("/metrics")
-    assert metrics_resp.status_code == 200
-    assert "rag_documents_indexed 0" in metrics_resp.text
-    assert 'rag_cache_hits_total{kind="search"}' in metrics_resp.text
-    assert 'rag_cache_hits_total{kind="ask"}' in metrics_resp.text
-    assert "rag_http_request_duration_seconds_bucket{" in metrics_resp.text
-    assert 'le="+Inf"' in metrics_resp.text
-
-
-def test_chunk_lifecycle_reindex_and_parent_delete_leaves_zero_orphans(
-    client: TestClient,
-) -> None:
-    """Regression test: reindexing a chunked doc with fewer chunks must remove stale tail chunks,
-    and DELETE /documents/{parent_id} must remove every derived chunk cleanly.
-    """
-    long_text = " ".join(
-        f"Sentença corporativa número {i} sobre arquitetura de segurança e conformidade antiga."
-        for i in range(1, 20)
-    )
-    first = client.post(
-        "/documents",
-        json={
-            "chunk": True,
-            "documents": [{"id": "manual", "text": long_text, "metadata": {"dept": "sec"}}],
-        },
-    )
-    assert first.status_code == 201
-    initial_chunks = first.json()["chunks_created"]
-    assert initial_chunks >= 3
-    assert first.json()["total_documents"] == initial_chunks
-    assert client.get("/documents/manual:chunk-0").status_code == 200
-
-    # Reindex the SAME document with much shorter text (1 chunk) — old tail chunks MUST be removed!
-    short = client.post(
-        "/documents",
-        json={
-            "chunk": True,
-            "documents": [
-                {
-                    "id": "manual",
-                    "text": "Nova política enxuta sobre autenticação FIDO2.",
-                    "metadata": {"dept": "sec"},
-                }
-            ],
-        },
-    )
-    assert short.status_code == 201
-    assert short.json() == {"ingested": 1, "chunks_created": 1, "total_documents": 1}
-    assert client.get("/documents/manual:chunk-1").status_code == 404
-
-    # Reindex back to multiple chunks and delete via parent ID
-    client.post(
-        "/documents",
-        json={
-            "chunk": True,
-            "documents": [{"id": "manual", "text": long_text, "metadata": {"dept": "sec"}}],
-        },
-    )
-    deleted = client.delete("/documents/manual")
-    assert deleted.status_code == 200
-    assert deleted.json() == {
-        "id": "manual",
-        "deleted": True,
-        "deleted_chunks": initial_chunks,
-        "total_documents": 0,
+    assert (markdown.status_code, pdf.status_code) == (201, 201)
+    assert client.get("/documents/sev1").json()["metadata"] == {
+        "filename": "runbook.md",
+        "team": "sre",
+        "page": "3",
     }
-    assert client.delete("/documents/manual").status_code == 404
+    assert client.get("/documents/policy.pdf").json()["chunks"][0]["text"] == "Politica de MFA"
 
 
-def test_document_upload_markdown_pdf_and_error_handling(client: TestClient) -> None:
-    md_resp = client.post(
-        "/documents/upload",
-        files={"file": ("runbook.md", b"# Runbook SEV1\nAbrir sala de crise em 5 minutos.")},
-        data={"document_id": "rb-sev1", "metadata_json": '{"team": "sre"}', "chunk": "true"},
+@pytest.mark.parametrize(
+    ("name", "content", "form", "status"),
+    [
+        ("a.exe", b"MZ", {}, 415),
+        ("a.pdf", b"%PDF-1.4 garbage", {}, 422),
+        ("a.txt", b"", {}, 422),
+        ("a.txt", b"x" * 2000, {}, 413),
+        ("a.txt", b"texto", {"document_id": "x" * 129}, 422),
+        ("a.txt", b"texto", {"metadata_json": "{"}, 422),
+        ("a.txt", b"texto", {"metadata_json": "[]"}, 422),
+    ],
+)
+def test_invalid_uploads_are_client_errors(
+    make_client: ClientFactory, name: str, content: bytes, form: dict[str, str], status: int
+) -> None:
+    client = make_client(offline_settings(max_upload_bytes=1024))
+
+    assert upload(client, name, content, **form).status_code == status
+
+
+def test_text_larger_than_a_document_is_refused(client: TestClient) -> None:
+    assert upload(client, "a.txt", b"x" * (MAX_INGEST_CHARS + 1)).status_code == 413
+
+
+def test_ingestion_does_not_block_other_requests(make_client: ClientFactory) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    class SlowEmbedder(LexicalHashEmbedding):
+        def embed_batch(self, texts: list[str]) -> list[list[float]]:
+            started.set()
+            assert release.wait(10)
+            return super().embed_batch(texts)
+
+    client = make_client(embedder=SlowEmbedder())
+    responses: list[int] = []
+    slow = threading.Thread(
+        target=lambda: responses.append(upload(client, "a.txt", b"texto").status_code)
     )
-    assert md_resp.status_code == 201
-    assert md_resp.json()["ingested"] == 1
-    doc = client.get("/documents/rb-sev1")
-    assert doc.status_code == 200
-    assert doc.json()["metadata"]["team"] == "sre"
-    assert doc.json()["metadata"]["filename"] == "runbook.md"
+    slow.start()
+    assert started.wait(10)
 
-    pdf_bytes = _make_minimal_pdf()
-    pdf_resp = client.post(
-        "/documents/upload",
-        files={"file": ("policy.pdf", pdf_bytes, "application/pdf")},
-        data={"document_id": "pdf-mfa", "chunk": "false"},
+    assert client.get("/health/live").status_code == 200  # Answers while the upload is running.
+
+    release.set()
+    slow.join(10)
+    assert responses == [201]
+
+
+# Search and answers
+
+
+def test_search_explains_scores(client: TestClient) -> None:
+    ingest(client, mfa="A VPN exige autenticação multifator.", ferias="Férias no portal Gente.")
+
+    best = client.post("/search", json={"query": "autenticação VPN"}).json()["results"][0]
+    assert best["id"] == "mfa"
+    assert set(best["scores"]) == {"vector", "lexical", "fused", "rerank"}
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"query": " "},
+        {"query": "a", "top_k": 101},
+        {"query": "a", "mode": "fuzzy"},
+        {"query": "a", "filters": {'bad"key': "v"}},
+        {"query": "a", "unknown": 1},
+    ],
+)
+def test_invalid_searches_are_refused(client: TestClient, invalid: dict[str, Any]) -> None:
+    assert client.post("/search", json=invalid).status_code == 422
+
+
+def test_cache_never_answers_about_another_error_code(make_client: ClientFactory) -> None:
+    class SameVectorEmbedder(LexicalHashEmbedding):
+        """Worst case of a real model: both questions get the same embedding."""
+
+        def embed_query(self, text: str) -> list[float]:
+            return super().embed_query("o que significa o erro")
+
+    client = make_client(embedder=SameVectorEmbedder())
+    ingest(client, e42="Erro ERR-5042: gateway fora.", e48="Erro ERR-5048: pool esgotado.")
+
+    first = client.post("/ask", json={"query": "o que é ERR-5042", "top_k": 1}).json()
+    second = client.post("/ask", json={"query": "o que é ERR-5048", "top_k": 1}).json()
+    repeated = client.post("/ask", json={"query": "o que é o ERR-5048", "top_k": 1}).json()
+
+    assert "gateway" in first["answer"]
+    assert "pool" in second["answer"]
+    assert not second["cache_hit"]
+    assert repeated["cache_hit"]
+
+
+@pytest.mark.parametrize("change", ["update", "delete", "clear"])
+def test_changes_to_the_corpus_invalidate_the_cache(client: TestClient, change: str) -> None:
+    ingest(client, prazo="O prazo é de 30 dias.")
+    question = {"query": "qual é o prazo"}
+    client.post("/search", json=question)
+    assert client.post("/search", json=question).json()["cache_hit"]
+
+    if change == "update":
+        ingest(client, prazo="O prazo é de 45 dias.")
+    elif change == "delete":
+        client.delete("/documents/prazo")
+    else:
+        assert client.delete("/cache").json() == {"cleared": True}
+
+    after = client.post("/search", json=question).json()
+    assert not after["cache_hit"]
+    expected = {"update": ["O prazo é de 45 dias."], "delete": []}
+    assert [r["text"] for r in after["results"]] == expected.get(change, ["O prazo é de 30 dias."])
+
+
+def test_cache_can_be_disabled(make_client: ClientFactory) -> None:
+    client = make_client(offline_settings(cache_backend="none"))
+    ingest(client, prazo="O prazo é de 30 dias.")
+
+    for _ in range(2):
+        assert not client.post("/search", json={"query": "prazo"}).json()["cache_hit"]
+
+
+def test_stream_is_server_sent_events(client: TestClient) -> None:
+    ingest(client, backup="O backup roda às 02h.")
+
+    response = client.post("/ask/stream", json={"query": "quando roda o backup"})
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["X-Accel-Buffering"] == "no"
+    assert response.text.startswith("event: sources\n")
+    assert "event: done\n" in response.text
+
+
+# Authentication, limits and headers
+
+
+def test_api_key_protects_everything_but_operations(make_client: ClientFactory) -> None:
+    client = make_client(offline_settings(api_key="chave-secreta"))
+    question = {"query": "teste"}
+
+    assert client.get("/health").status_code == 200
+    assert client.post("/search", json=question).status_code == 401
+    for key, status in (("errada", 401), ("não-ascii", 401), ("chave-secreta", 200)):
+        headers = {b"X-API-Key": key.encode()}
+        assert client.post("/search", json=question, headers=headers).status_code == status
+
+
+def test_every_data_route_requires_the_api_key(make_client: ClientFactory) -> None:
+    client = make_client(offline_settings(api_key="chave-secreta"))
+    paths = client.get("/openapi.json").json()["paths"]
+
+    unprotected = {
+        path
+        for path, methods in paths.items()
+        for spec in methods.values()
+        if "security" not in spec
+    }
+
+    assert unprotected == {"/health", "/health/live", "/metrics"}
+
+
+def test_rate_limit_ignores_forged_addresses(make_client: ClientFactory) -> None:
+    client = make_client(
+        offline_settings(trust_proxy_headers=True, rate_limit_requests_per_minute=2)
     )
-    assert pdf_resp.status_code == 201
-    assert "MFA" in client.get("/documents/pdf-mfa").json()["text"]
 
-    bad_ext = client.post(
-        "/documents/upload",
-        files={"file": ("malware.exe", b"MZ\x90\x00")},
-    )
-    assert bad_ext.status_code == 415
-
-
-def test_hybrid_dense_sparse_search_and_metadata_filter(client: TestClient) -> None:
-    client.post(
-        "/documents",
-        json={
-            "documents": [
-                {
-                    "id": "it-1",
-                    "text": "A política de segurança corporativa exige autenticação multifator.",
-                    "metadata": {"department": "it"},
-                },
-                {
-                    "id": "hr-1",
-                    "text": "O manual de segurança no trabalho trata de ergonomia e férias.",
-                    "metadata": {"department": "hr"},
-                },
-            ]
-        },
-    )
-    for mode in ("hybrid", "dense", "sparse"):
-        response = client.post(
-            "/search",
-            json={
-                "query": "seguranca corporativa",
-                "mode": mode,
-                "top_k": 5,
-                "filters": {"department": "it"},
-            },
+    def ask(forwarded_for: str) -> Any:
+        return client.post(
+            "/search", json={"query": "a"}, headers={"X-Forwarded-For": forwarded_for}
         )
-        assert response.status_code == 200
-        body = response.json()
-        assert len(body["results"]) == 1
-        assert body["results"][0]["id"] == "it-1"
+
+    responses = [ask(f"1.1.1.{i}, 203.0.113.7") for i in range(4)]
+    assert [response.status_code for response in responses] == [200, 200, 429, 429]
+    assert responses[0].headers["X-RateLimit-Remaining"] == "1"
+    assert int(responses[2].headers["Retry-After"]) >= 1
+
+    assert ask("203.0.113.8").status_code == 200
+    assert client.get("/health", headers={"X-Forwarded-For": "203.0.113.7"}).status_code == 200
 
 
-def test_semantic_cache_filter_isolation_and_clear(client: TestClient) -> None:
-    client.post(
-        "/documents",
-        json={
-            "documents": [
-                {"id": "1", "text": "manual de férias do RH", "metadata": {"dept": "hr"}},
-                {"id": "2", "text": "manual de férias de engenharia", "metadata": {"dept": "eng"}},
-            ]
-        },
+def test_excess_requests_are_rejected_even_when_every_worker_is_busy(
+    make_client: ClientFactory,
+) -> None:
+    workers = 40  # Size of the thread pool that runs the endpoints.
+    release, busy = threading.Event(), threading.Semaphore(0)
+
+    class StuckEmbedder(LexicalHashEmbedding):
+        def embed_query(self, text: str) -> list[float]:
+            busy.release()
+            release.wait(10)
+            return super().embed_query(text)
+
+    client = make_client(
+        offline_settings(rate_limit_requests_per_minute=workers), embedder=StuckEmbedder()
     )
-    first = client.post("/search", json={"query": "manual de férias", "filters": {"dept": "hr"}})
-    assert first.json()["cache_hit"] is False
-    assert [r["id"] for r in first.json()["results"]] == ["1"]
 
-    second = client.post("/search", json={"query": "manual de ferias", "filters": {"dept": "hr"}})
-    assert second.json()["cache_hit"] is True
+    def search() -> int:
+        return client.post("/search", json={"query": "a"}).status_code
 
-    other_filter = client.post(
-        "/search", json={"query": "manual de férias", "filters": {"dept": "eng"}}
+    with ThreadPoolExecutor(workers + 1) as pool:
+        running = [pool.submit(search) for _ in range(workers)]
+        assert all(busy.acquire(timeout=10) for _ in range(workers))
+        try:
+            assert pool.submit(search).result(timeout=3) == 429
+        finally:
+            release.set()
+        assert {future.result(timeout=10) for future in running} == {200}
+
+
+@pytest.mark.parametrize("path", ["/search", "/documents/upload"])
+@pytest.mark.parametrize("declares_length", [True, False])
+def test_oversized_bodies_are_cut_off(
+    make_client: ClientFactory, path: str, declares_length: bool
+) -> None:
+    client = make_client(offline_settings(max_request_bytes=10_000))
+    sent = 0
+
+    def body() -> Iterator[bytes]:
+        nonlocal sent
+        for _ in range(100):
+            sent += 1000
+            yield b" " * 1000
+
+    content_type = "multipart/form-data; boundary=x" if "upload" in path else "application/json"
+    response = client.post(
+        path,
+        content=b" " * 100_000 if declares_length else body(),
+        headers={"Content-Type": content_type},
     )
-    assert other_filter.json()["cache_hit"] is False
-    assert [r["id"] for r in other_filter.json()["results"]] == ["2"]
 
-    assert client.delete("/cache").json() == {"cleared": True}
-    after_clear = client.post(
-        "/search", json={"query": "manual de férias", "filters": {"dept": "hr"}}
+    assert response.status_code == 413
+    assert response.json()["detail"] == "The request body exceeds 10000 bytes."
+
+
+def test_request_id_is_echoed_and_cors_covers_error_responses(make_client: ClientFactory) -> None:
+    client = make_client(offline_settings(api_key="k", cors_origins="https://app.test"))
+
+    response = client.post(
+        "/search",
+        json={"query": "a"},
+        headers={"X-Request-ID": "trace-1", "Origin": "https://app.test"},
     )
-    assert after_clear.json()["cache_hit"] is False
+
+    assert response.status_code == 401
+    assert response.headers["X-Request-ID"] == "trace-1"
+    assert response.headers["Access-Control-Allow-Origin"] == "https://app.test"
 
 
-def test_ask_caches_llm_answer_and_stream_emits_sse(client: TestClient) -> None:
-    client.post(
-        "/documents",
-        json={
-            "documents": [
-                {
-                    "id": "sre-1",
-                    "text": (
-                        "Snapshots horários do Qdrant garantem RPO de 15 minutos "
-                        "e RTO de 30 minutos."
-                    ),
-                    "metadata": {"team": "sre"},
-                }
-            ]
-        },
+def test_root_redirects_to_the_documentation(client: TestClient) -> None:
+    assert client.get("/", follow_redirects=False).headers["location"] == "/docs"
+
+
+# Degraded dependencies
+
+
+def make_flaky_client(make_client: ClientFactory) -> tuple[TestClient, FlakyQdrant]:
+    qdrant = FlakyQdrant()
+    store = QdrantVectorStore(
+        qdrant, collection="docs", vector_size=384, embedding_model="lexical_hash", embedded=True
     )
-    first = client.post("/ask", json={"query": "Qual é o RPO do Qdrant?", "top_k": 2})
-    assert first.status_code == 200
-    body = first.json()
-    assert "[1]" in body["answer"]
-    assert body["cache_hit"] is False
-    assert body["llm_called"] is True
+    return make_client(store=store), qdrant
 
-    # Follow-up ask hits answer cache and SKIPS the LLM call
-    second = client.post("/ask", json={"query": "Qual e o RPO do Qdrant?", "top_k": 2})
-    assert second.status_code == 200
-    assert second.json()["cache_hit"] is True
-    assert second.json()["llm_called"] is False
 
-    # SSE streaming endpoint emits sources, token, and done events
-    stream_resp = client.post(
-        "/ask/stream",
-        json={"query": "Qual é o RTO do Qdrant?", "top_k": 2},
+def test_health_reports_version_and_backends(client: TestClient) -> None:
+    body = client.get("/health").json()
+
+    assert body["status"] == "ok"
+    assert body["version"] == __version__
+    assert body["dependencies"] == {"vector_store": True, "cache": True, "rate_limit": True}
+    assert body["backends"]["embeddings"] == "lexical_hash"
+
+
+def test_vector_store_outage_is_visible_and_retryable(make_client: ClientFactory) -> None:
+    client, qdrant = make_flaky_client(make_client)
+    qdrant.down = True
+
+    search = client.post("/search", json={"query": "a"})
+    assert search.status_code == 503
+    assert search.headers["Retry-After"] == "5"
+    assert search.json()["detail"] == "vector_store unavailable: ResponseHandlingException"
+
+    health = client.get("/health")
+    assert (health.status_code, health.json()["status"]) == (503, "unavailable")
+    assert client.get("/health/live").status_code == 200
+
+    metrics = client.get("/metrics")
+    assert metrics.status_code == 200
+    assert "rag_vector_store_up 0.0" in metrics.text
+    assert 'rag_dependency_errors_total{dependency="vector_store"} 1.0' in metrics.text
+
+
+def test_failed_ingest_keeps_the_document_searchable(make_client: ClientFactory) -> None:
+    client, qdrant = make_flaky_client(make_client)
+    ingest(client, prazo="O prazo é de 30 dias.")
+
+    qdrant.broken_operations = {"upsert"}
+    update = {"documents": [{"id": "prazo", "text": "O prazo é de 45 dias."}]}
+    assert client.post("/documents", json=update).status_code == 503
+
+    results = client.post("/search", json={"query": "prazo"}).json()["results"]
+    assert [result["text"] for result in results] == ["O prazo é de 30 dias."]
+
+
+def test_deletion_that_finishes_after_its_timeout_leaves_nothing_cached(
+    make_client: ClientFactory,
+) -> None:
+    client, qdrant = make_flaky_client(make_client)
+    ingest(client, prazo="O prazo é de 30 dias.")
+    question = {"query": "qual é o prazo"}
+    client.post("/search", json=question)
+
+    qdrant.slow_operations.add("delete")
+    assert client.delete("/documents/prazo").status_code == 503
+    assert not client.post("/search", json=question).json()["cache_hit"]
+
+    qdrant.finish_slow_operations()
+    assert client.delete("/documents/prazo").status_code == 404
+    assert client.post("/search", json=question).json()["results"] == []
+
+
+def test_redis_outage_degrades_but_keeps_answering(make_client: ClientFactory) -> None:
+    redis: Any = UnreachableRedis()
+    client = make_client(
+        cache=SemanticCache(RedisCacheBackend(redis, vector_size=384)),
+        rate_limiter=RedisRateLimiter(redis),
     )
-    assert stream_resp.status_code == 200
-    assert "text/event-stream" in stream_resp.headers["content-type"]
-    text = stream_resp.text
-    assert "event: sources" in text
-    assert "event: token" in text
-    assert "event: done" in text
+    ingest(client, backup="O backup roda às 02h.")
+
+    assert client.post("/search", json={"query": "backup"}).json()["results"]
+    health = client.get("/health")
+    assert (health.status_code, health.json()["status"]) == (200, "degraded")
 
 
-def test_validation_errors_and_request_id_sanitization(client: TestClient) -> None:
-    assert client.post("/search", json={"query": "   "}).status_code == 422
-    assert client.post("/search", json={"query": "ok", "unknown": 1}).status_code == 422
-    assert client.post("/documents", json={"documents": []}).status_code == 422
+def test_llm_outage_is_retryable_and_streams_an_error(make_client: ClientFactory) -> None:
+    client = make_client(llm=ScriptedLLM(fail_after=0))
+    ingest(client, backup="O backup roda às 02h.")
+    question = {"query": "quando roda o backup"}
 
-    valid = client.get("/health", headers={"X-Request-ID": "trace-abc_123"})
-    assert valid.headers["X-Request-ID"] == "trace-abc_123"
-
-    malicious = client.get("/health", headers={"X-Request-ID": "bad id\r\n"})
-    assert len(malicious.headers["X-Request-ID"]) == 36
+    assert client.post("/ask", json=question).status_code == 503
+    assert "event: error\n" in client.post("/ask/stream", json=question).text
 
 
-def test_api_key_auth_and_proxy_aware_rate_limiting() -> None:
-    protected_settings = Settings(
-        app_env="test",
-        embedding_provider="lexical_hash",
-        sparse_provider="lexical_tf",
-        reranker_provider="lexical",
-        api_key="super-secret-key",
-        trust_proxy_headers=True,
-        rate_limit_requests_per_minute=2,
-    )
-    with TestClient(create_app(settings=protected_settings)) as protected:
-        assert protected.get("/health").status_code == 200
-        assert protected.post("/search", json={"query": "test"}).status_code == 401
+# Observability
 
-        headers_a: dict[str, Any] = {
-            "X-API-Key": "super-secret-key",
-            "X-Forwarded-For": "203.0.113.10, 10.0.0.1",
-        }
-        headers_b: dict[str, Any] = {
-            "X-API-Key": "super-secret-key",
-            "X-Forwarded-For": "203.0.113.20, 10.0.0.1",
-        }
 
-        assert protected.post("/search", json={"query": "a"}, headers=headers_a).status_code == 200
-        assert protected.post("/search", json={"query": "a"}, headers=headers_a).status_code == 200
-        # Client A is now rate limited
-        throttled = protected.post("/search", json={"query": "a"}, headers=headers_a)
-        assert throttled.status_code == 429
-        assert "Retry-After" in throttled.headers
+def test_unexpected_errors_are_logged_counted_and_traceable(
+    make_client: ClientFactory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class BrokenEmbedder(LexicalHashEmbedding):
+        def embed_query(self, text: str) -> list[float]:
+            raise RuntimeError("boom")
 
-        # Client B behind the same proxy still has its own independent quota
-        assert protected.post("/search", json={"query": "a"}, headers=headers_b).status_code == 200
+    client = make_client(embedder=BrokenEmbedder())
+    response = client.post("/search", json={"query": "a"}, headers={"X-Request-ID": "trace-9"})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal server error.", "request_id": "trace-9"}
+    assert 'path="/search",status="500"} 1.0' in client.get("/metrics").text
+
+    logs = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    error = next(entry for entry in logs if entry["level"] == "ERROR")
+    assert error["request_id"] == "trace-9"
+    assert "RuntimeError: boom" in error["exception"]
+    access = next(entry for entry in logs if entry["message"] == "http_request")
+    assert (access["path"], access["status_code"]) == ("/search", 500)
+
+
+def test_metrics_do_not_grow_with_what_clients_invent(client: TestClient) -> None:
+    def visit_and_measure(paths: range) -> str:
+        for i in paths:
+            client.get(f"/invented/{i}")
+            client.get(f"/documents/{i}")
+            client.request(f"INVENTED{i}", "/search")
+        client.get("/metrics")
+        return client.get("/metrics").text
+
+    before = visit_and_measure(range(1))
+    after = visit_and_measure(range(1, 50))
+
+    assert len(after.splitlines()) == len(before.splitlines())
+    assert 'path="unmatched",status="404"} 50.0' in after
+    assert 'path="/documents/{document_id:path}",status="404"} 50.0' in after

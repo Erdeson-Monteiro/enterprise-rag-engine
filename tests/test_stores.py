@@ -1,280 +1,225 @@
-from types import SimpleNamespace
-from typing import Any
+import threading
+from typing import Any, Literal
 
-from app.embeddings import SparseVectorData, cosine_similarity
-from app.schemas import Document
+import httpx
+import pytest
+from qdrant_client.http import models as qmodels
+from qdrant_client.http.exceptions import UnexpectedResponse
+
+from app.embeddings import LexicalHashEmbedding, LexicalSparseEmbedding
+from app.resilience import DependencyError
 from app.stores import (
-    IndexedDocument,
-    InMemoryVectorStore,
+    Chunk,
+    FusionConfig,
+    IncompatibleCollectionError,
+    IndexedChunk,
     QdrantVectorStore,
-    document_id_to_point_id,
+    SearchHit,
 )
+from tests.doubles import FlakyQdrant
+
+DENSE = LexicalHashEmbedding(size=64)
+SPARSE = LexicalSparseEmbedding()
 
 
-class FakeQdrantClient:
-    """Fake QdrantClient verifying named dense+sparse vectors, RRF prefetch, batch, and filters."""
-
-    def __init__(self) -> None:
-        self.collections: dict[str, dict[str, Any]] = {}
-        self.points: dict[str, dict[str, Any]] = {}
-        self.payload_indexes: list[str] = []
-        self.used_prefetch_rrf = False
-
-    def collection_exists(self, collection_name: str) -> bool:
-        return collection_name in self.collections
-
-    def create_collection(
-        self,
-        collection_name: str,
-        vectors_config: Any,
-        sparse_vectors_config: Any = None,
-    ) -> None:
-        self.collections[collection_name] = {
-            "vectors": vectors_config,
-            "sparse": sparse_vectors_config,
-        }
-
-    def create_payload_index(
-        self, collection_name: str, field_name: str, field_schema: Any, wait: bool = True
-    ) -> None:
-        self.payload_indexes.append(field_name)
-
-    def upsert(self, collection_name: str, points: list[Any], wait: bool = True) -> None:
-        for point in points:
-            self.points[str(point.id)] = {
-                "id": str(point.id),
-                "vector": point.vector,
-                "payload": dict(point.payload),
-            }
-
-    def retrieve(
-        self,
-        collection_name: str,
-        ids: list[str],
-        with_payload: bool = True,
-        with_vectors: bool = True,
-    ) -> list[Any]:
-        records = []
-        for point_id in ids:
-            item = self.points.get(str(point_id))
-            if item is not None:
-                records.append(SimpleNamespace(**item))
-        return records
-
-    def _matches_filter(self, payload: dict[str, Any], flt: Any) -> bool:
-        if flt is None:
-            return True
-        if getattr(flt, "must", None):
-            for cond in flt.must:
-                if not self._matches_condition(payload, cond):
-                    return False
-        should = getattr(flt, "should", None)
-        return not should or any(self._matches_condition(payload, cond) for cond in should)
-
-    @staticmethod
-    def _matches_condition(payload: dict[str, Any], cond: Any) -> bool:
-        if cond.key.startswith("metadata."):
-            key = cond.key.removeprefix("metadata.")
-            return bool(payload.get("metadata", {}).get(key) == cond.match.value)
-        return bool(payload.get(cond.key) == cond.match.value)
-
-    def count(self, collection_name: str, count_filter: Any = None, exact: bool = True) -> Any:
-        total = sum(
-            1
-            for item in self.points.values()
-            if self._matches_filter(item["payload"], count_filter)
-        )
-        return SimpleNamespace(count=total)
-
-    def delete(self, collection_name: str, points_selector: Any, wait: bool = True) -> None:
-        flt = getattr(points_selector, "filter", None)
-        if flt is not None:
-            to_del = [
-                pid
-                for pid, item in self.points.items()
-                if self._matches_filter(item["payload"], flt)
-            ]
-            for pid in to_del:
-                self.points.pop(pid, None)
-            return
-        for pid in points_selector.points:
-            self.points.pop(str(pid), None)
-
-    def query_points(
-        self,
-        collection_name: str,
-        query: Any = None,
-        using: str | None = None,
-        prefetch: list[Any] | None = None,
-        query_filter: Any = None,
-        limit: int = 5,
-        with_payload: bool = True,
-    ) -> Any:
-        if prefetch is not None:
-            self.used_prefetch_rrf = True
-            # Score using dense prefetch + sparse prefetch RRF
-            dense_pf = prefetch[0]
-            return self._score_dense(dense_pf.query, dense_pf.filter, limit)
-        if using == "sparse":
-            return self._score_sparse(query, query_filter, limit)
-        return self._score_dense(query, query_filter, limit)
-
-    def query_batch_points(self, collection_name: str, requests: list[Any]) -> list[Any]:
-        return [
-            self.query_points(
-                collection_name=collection_name,
-                query=req.query,
-                using=req.using,
-                query_filter=req.filter,
-                limit=req.limit,
-                with_payload=True,
-            )
-            for req in requests
-        ]
-
-    def _score_dense(self, query_vec: list[float], flt: Any, limit: int) -> Any:
-        scored = []
-        for item in self.points.values():
-            if not self._matches_filter(item["payload"], flt):
-                continue
-            score = cosine_similarity(query_vec, item["vector"]["dense"])
-            scored.append(SimpleNamespace(id=item["id"], score=score, payload=item["payload"]))
-        scored.sort(key=lambda p: p.score, reverse=True)
-        return SimpleNamespace(points=scored[:limit])
-
-    def _score_sparse(self, sparse_q: Any, flt: Any, limit: int) -> Any:
-        q_map = dict(zip(sparse_q.indices, sparse_q.values, strict=True))
-        scored = []
-        for item in self.points.values():
-            if not self._matches_filter(item["payload"], flt):
-                continue
-            doc_sparse = item["vector"].get("sparse")
-            if doc_sparse is None:
-                continue
-            d_map = dict(zip(doc_sparse.indices, doc_sparse.values, strict=True))
-            score = sum(val * d_map.get(idx, 0.0) for idx, val in q_map.items())
-            if score > 0:
-                scored.append(SimpleNamespace(id=item["id"], score=score, payload=item["payload"]))
-        scored.sort(key=lambda p: p.score, reverse=True)
-        return SimpleNamespace(points=scored[:limit])
-
-    def get_collections(self) -> Any:
-        return SimpleNamespace(collections=list(self.collections))
-
-    def close(self) -> None:
-        return None
+def make_store(client: Any = None, **options: Any) -> QdrantVectorStore:
+    arguments: dict[str, Any] = {
+        "collection": "docs",
+        "vector_size": 64,
+        "embedding_model": "model-a",
+        "embedded": True,
+    }
+    return QdrantVectorStore(client or FlakyQdrant(), **(arguments | options))
 
 
-def test_in_memory_vector_store_crud_filters_and_parent_deletion() -> None:
-    store = InMemoryVectorStore()
-    store.upsert(
+def indexed(chunk_id: str, text: str, parent: str | None = None, **metadata: str) -> IndexedChunk:
+    return IndexedChunk(
+        chunk=Chunk(chunk_id, parent or chunk_id, text, metadata),
+        dense_vector=DENSE.embed_query(text),
+        sparse_vector=SPARSE.embed_query(text),
+    )
+
+
+def search(store: QdrantVectorStore, query: str, top_k: int = 5, **options: Any) -> list[SearchHit]:
+    arguments: dict[str, Any] = {
+        "dense_vector": DENSE.embed_query(query),
+        "sparse_vector": SPARSE.embed_query(query),
+    }
+    return store.search(top_k=top_k, **(arguments | options))
+
+
+def test_replace_drops_the_chunks_a_document_no_longer_has() -> None:
+    store = make_store()
+    store.replace(
+        ["manual"], [indexed(f"manual:chunk-{i}", f"parte {i}", "manual") for i in (0, 1)]
+    )
+    store.replace(["other"], [indexed("other", "outro documento")])
+
+    store.replace(["manual"], [indexed("manual", "versão curta")])
+
+    assert [chunk.text for chunk in store.get("manual")] == ["versão curta"]
+    assert store.get("manual:chunk-1") == []
+    assert store.count() == 2
+
+
+def test_failed_replace_keeps_the_previous_version() -> None:
+    client = FlakyQdrant()
+    store = make_store(client)
+    store.replace(["policy"], [indexed("policy", "versão antiga")])
+
+    client.broken_operations = {"upsert"}
+    with pytest.raises(DependencyError, match="vector_store unavailable"):
+        store.replace(["policy"], [indexed("policy", "versão nova")])
+
+    assert [chunk.text for chunk in store.get("policy")] == ["versão antiga"]
+
+
+def test_large_documents_are_written_and_read_in_order() -> None:
+    store = make_store()
+    total = 300  # More than one upsert batch and more than one scroll page.
+    store.replace(
+        ["big"],
         [
-            IndexedDocument(
-                document=Document(
-                    id="doc:chunk-0", text="alpha security", metadata={"env": "prod"}
-                ),
-                parent_id="doc",
-                dense_vector=[1.0, 0.0],
-                sparse_vector=SparseVectorData(indices=[1], values=[1.0]),
-            ),
-            IndexedDocument(
-                document=Document(id="doc:chunk-1", text="beta security", metadata={"env": "prod"}),
-                parent_id="doc",
-                dense_vector=[0.8, 0.2],
-                sparse_vector=SparseVectorData(indices=[2], values=[1.0]),
-            ),
-            IndexedDocument(
-                document=Document(id="other", text="other doc", metadata={"env": "dev"}),
-                parent_id="other",
-                dense_vector=[0.0, 1.0],
-                sparse_vector=SparseVectorData(indices=[3], values=[1.0]),
-            ),
-        ]
+            indexed(f"big:chunk-{i}", f"parte {i}", "big", chunk_index=str(i))
+            for i in reversed(range(total))
+        ],
     )
-    assert store.count() == 3
-    hits = store.search(
-        query_text="alpha security",
-        dense_vector=[1.0, 0.0],
-        sparse_vector=SparseVectorData(indices=[1], values=[1.0]),
-        top_k=5,
-        filters={"env": "prod"},
-    )
-    assert [h.document.id for h in hits] == ["doc:chunk-0", "doc:chunk-1"]
 
-    # Deleting parent ID removes all chunks belonging to "doc"
+    assert [chunk.text for chunk in store.get("big")] == [f"parte {i}" for i in range(total)]
+
+
+def test_delete_removes_one_chunk_or_the_whole_document() -> None:
+    store = make_store()
+    store.replace(["doc"], [indexed(f"doc:chunk-{i}", f"parte {i}", "doc") for i in range(3)])
+
+    assert store.delete("doc:chunk-1") == 1
     assert store.delete("doc") == 2
-    assert store.count() == 1
+    assert store.delete("doc") == 0
+    assert store.count() == 0
 
 
-def test_qdrant_vector_store_native_hybrid_rrf_weighted_and_parent_delete() -> None:
-    fake = FakeQdrantClient()
-    store = QdrantVectorStore(collection_name="docs", vector_size=2, client=fake)
-
-    assert "dense" in fake.collections["docs"]["vectors"]
-    assert "sparse" in fake.collections["docs"]["sparse"]
-    assert "parent_id" in fake.payload_indexes
-    assert store.healthcheck() is True
-
-    store.upsert(
-        [
-            IndexedDocument(
-                document=Document(id="handbook:chunk-0", text="MFA VPN", metadata={"dept": "it"}),
-                parent_id="handbook",
-                dense_vector=[1.0, 0.0],
-                sparse_vector=SparseVectorData(indices=[10], values=[2.0]),
-            ),
-            IndexedDocument(
-                document=Document(id="handbook:chunk-1", text="SSO Okta", metadata={"dept": "it"}),
-                parent_id="handbook",
-                dense_vector=[0.9, 0.1],
-                sparse_vector=SparseVectorData(indices=[20], values=[1.5]),
-            ),
-            IndexedDocument(
-                document=Document(id="hr-1", text="Férias CLT", metadata={"dept": "hr"}),
-                parent_id="hr-1",
-                dense_vector=[0.0, 1.0],
-                sparse_vector=SparseVectorData(indices=[30], values=[1.0]),
-            ),
-        ]
+@pytest.mark.parametrize("strategy", ["rrf", "weighted"])
+def test_hybrid_search_explains_each_signal(strategy: Literal["rrf", "weighted"]) -> None:
+    store = make_store(fusion=FusionConfig(strategy=strategy))
+    store.replace(
+        ["mfa", "ferias"],
+        [indexed("mfa", "autenticação multifator na VPN"), indexed("ferias", "férias do RH")],
     )
-    assert store.count() == 3
-    assert document_id_to_point_id("handbook:chunk-0") in fake.points
 
-    # Native Qdrant Prefetch + RRF
-    rrf_hits = store.search(
-        query_text="MFA",
-        dense_vector=[1.0, 0.0],
-        sparse_vector=SparseVectorData(indices=[10], values=[1.0]),
-        top_k=5,
-        filters={"dept": "it"},
-        mode="hybrid",
-        fusion_strategy="rrf",
+    best, other = search(store, "autenticação multifator")
+
+    assert best.chunk.id == "mfa"
+    assert best.score > other.score
+    assert best.lexical_score == 1.0
+    assert best.vector_score is not None
+    assert 0 < best.vector_score < 1
+    assert other.lexical_score is None  # It shares no term with the query.
+
+
+@pytest.mark.parametrize("rrf_k", [2, 60])
+def test_rrf_score_reflects_the_configured_k(rrf_k: int) -> None:
+    store = make_store(fusion=FusionConfig(rrf_k=rrf_k))
+    store.replace(["a", "b"], [indexed("a", "alfa beta gama"), indexed("b", "alfa delta")])
+
+    first, second = search(store, "alfa beta gama")
+
+    assert first.score == 1.0  # First in both lists.
+    assert second.score == pytest.approx(rrf_k / (rrf_k + 1), abs=1e-5)  # Second in both.
+
+
+def test_single_signal_search_uses_only_that_signal() -> None:
+    store = make_store()
+    store.replace(["a"], [indexed("a", "alfa beta")])
+
+    [dense] = search(store, "alfa", sparse_vector=None)
+    [sparse] = search(store, "alfa", dense_vector=None)
+
+    assert dense.vector_score == dense.score
+    assert dense.lexical_score is None
+    assert sparse.lexical_score == sparse.score
+    assert sparse.vector_score is None
+
+
+def test_query_without_words_falls_back_to_the_dense_signal() -> None:
+    store = make_store()
+    store.replace(["a", "punctuation"], [indexed("a", "alfa"), indexed("punctuation", "!!! ???")])
+
+    assert search(store, "???", dense_vector=DENSE.embed_query("alfa"))[0].chunk.id == "a"
+    assert search(store, "???", dense_vector=None) == []
+
+
+@pytest.mark.parametrize("key", ["department", "cost.center", "área"])
+def test_filters_match_metadata_keys_exactly(key: str) -> None:
+    store = make_store()
+    store.replace(
+        ["a", "b"], [indexed("a", "alfa", **{key: "it"}), indexed("b", "alfa", **{key: "hr"})]
     )
-    assert fake.used_prefetch_rrf is True
-    assert len(rrf_hits) == 2
-    assert rrf_hits[0].document.id == "handbook:chunk-0"
 
-    # Weighted batched mode & sparse-only mode
-    weighted_hits = store.search(
-        query_text="MFA",
-        dense_vector=[1.0, 0.0],
-        sparse_vector=SparseVectorData(indices=[10], values=[1.0]),
-        top_k=5,
-        mode="hybrid",
-        fusion_strategy="weighted",
+    assert [hit.chunk.id for hit in search(store, "alfa", filters={key: "it"})] == ["a"]
+
+
+def test_reopening_a_collection_requires_the_same_embedding_model() -> None:
+    client = FlakyQdrant()
+    make_store(client).replace(["a"], [indexed("a", "alfa")])
+
+    make_store(client)
+    with pytest.raises(IncompatibleCollectionError, match=r"'model-a'.*'model-b'"):
+        make_store(client, embedding_model="model-b")
+    with pytest.raises(IncompatibleCollectionError, match="128 dimensions"):
+        make_store(client, vector_size=128)
+
+
+def test_collections_from_other_applications_are_refused() -> None:
+    client = FlakyQdrant()
+    client.create_collection(
+        "docs", vectors_config=qmodels.VectorParams(size=64, distance=qmodels.Distance.COSINE)
     )
-    assert weighted_hits[0].document.id == "handbook:chunk-0"
 
-    sparse_hits = store.search(
-        query_text="MFA",
-        dense_vector=[1.0, 0.0],
-        sparse_vector=SparseVectorData(indices=[10], values=[1.0]),
-        top_k=5,
-        mode="sparse",
-    )
-    assert [h.document.id for h in sparse_hits] == ["handbook:chunk-0"]
+    with pytest.raises(IncompatibleCollectionError, match="named vectors"):
+        make_store(client)
 
-    # Deleting by parent_id deletes both chunks in one filter operation
-    assert store.delete("handbook") == 2
-    assert store.count() == 1
-    assert store.delete("handbook") == 0
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [(500, DependencyError), (400, UnexpectedResponse)]
+)
+def test_only_server_failures_are_reported_as_an_outage(
+    status: int, expected: type[Exception]
+) -> None:
+    client = FlakyQdrant()
+    store = make_store(client)
+    client.error = UnexpectedResponse(status, "reason", b"", httpx.Headers())
+    client.down = True
+
+    with pytest.raises(expected):
+        store.count()
+
+
+def test_healthcheck_reports_an_unreachable_server() -> None:
+    client = FlakyQdrant()
+    store = make_store(client)
+    assert store.healthcheck()
+
+    client.down = True
+    assert not store.healthcheck()
+
+
+def test_embedded_mode_supports_concurrent_reads_and_writes() -> None:
+    store = make_store()
+    failures: list[Exception] = []
+
+    def work(worker: int) -> None:
+        try:
+            for i in range(15):
+                store.replace([f"{worker}-{i}"], [indexed(f"{worker}-{i}", f"alfa {i}")])
+                search(store, "alfa")
+        except Exception as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert failures == []
+    assert store.count() == 90
