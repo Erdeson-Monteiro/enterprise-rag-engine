@@ -1,11 +1,5 @@
-.git
-.venv
-.pytest_cache
-.ruff_cache
-.mypy_cache
-__pycache__
-*.pyc
-.env
-tests
-docs
-.github
+*
+!app
+!pyproject.toml
+!uv.lock
+**/__pycache__
