@@ -1,37 +1,46 @@
-.PHONY: install format lint typecheck test test-integration eval eval-baseline check run docker-up docker-down
+.DEFAULT_GOAL := help
+.PHONY: help install format lint typecheck test check test-integration eval audit run seed docker-up docker-down
 
-install:
-	python -m pip install -e ".[dev]"
+help: ## Lista os comandos
+	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "%-18s %s\n", $$1, $$2}'
 
-format:
-	ruff format .
+install: ## Instala as dependências exatas do uv.lock
+	uv sync --locked
 
-lint:
-	ruff check .
-	ruff format --check .
+format: ## Formata o código
+	uv run ruff check --fix .
+	uv run ruff format .
 
-typecheck:
-	mypy app
+lint: ## Verifica estilo e problemas comuns
+	uv run ruff check .
+	uv run ruff format --check .
 
-test:
-	pytest -m "not integration" --cov=app --cov-report=term-missing --cov-fail-under=85
+typecheck: ## Verifica os tipos
+	uv run mypy
 
-test-integration:
-	pytest -m integration -v
+test: ## Testes unitários com cobertura, sem rede
+	uv run pytest -m "not integration" --cov
 
-eval:
-	python -m eval.evaluate --provider fastembed
+check: lint typecheck test ## Tudo que o CI exige e que roda sem rede
 
-eval-baseline:
-	python -m eval.evaluate --provider lexical_hash
+test-integration: ## Testes contra Qdrant e Redis Stack reais
+	uv run pytest -m integration
 
-check: lint typecheck test
+eval: ## Benchmark com os modelos reais (leva alguns minutos)
+	uv run python -m eval.evaluate
 
-run:
-	uvicorn app.main:app --reload
+audit: ## Procura vulnerabilidades conhecidas nas dependências
+	uv audit --locked --preview-features audit-command \
+		--ignore-until-fixed GHSA-rr9w-vmjp-9cg9 # Pillow ImageMath: não processamos imagens.
 
-docker-up:
-	docker compose up -d --build
+run: ## Sobe a API local com recarga automática
+	uv run uvicorn app.main:app --reload
 
-docker-down:
+seed: ## Indexa os documentos de exemplo na API que está rodando
+	uv run python scripts/seed.py
+
+docker-up: ## Sobe API, Qdrant e Redis Stack
+	docker compose up --build --detach --wait
+
+docker-down: ## Derruba os containers e mantém os dados
 	docker compose down
