@@ -1,175 +1,124 @@
-from typing import Literal
-
-from app.embeddings import (
-    Embedder,
-    LexicalHashBaseline,
-    LexicalSparseBaseline,
-    SparseEmbedder,
-)
+from app.embeddings import Embedder, SparseEmbedder
+from app.observability import Metrics
 from app.reranker import Reranker
 from app.schemas import Document, ScoreBreakdown, SearchResult
-from app.stores import IndexedDocument, InMemoryVectorStore, VectorStore
+from app.stores import Chunk, IndexedChunk, SearchMode, VectorStore
 from app.text import chunk_text
 
 
 class HybridSearchEngine:
-    """Lock-free hybrid retrieval engine delegating dense + sparse storage to VectorStore.
-
-    - Zero locks around network or model inference calls (embed, store, reranker).
-    - Atomic chunk lifecycle: reindexing a parent document cleans up previous chunks before
-      inserting new ones, and deleting by parent ID removes all derived chunks cleanly.
-    """
+    """Turn documents into indexed chunks and queries into ranked chunks."""
 
     def __init__(
         self,
-        vector_size: int = 384,
-        embedder: Embedder | None = None,
-        sparse_embedder: SparseEmbedder | None = None,
-        store: VectorStore | None = None,
+        *,
+        store: VectorStore,
+        embedder: Embedder,
+        sparse_embedder: SparseEmbedder,
         reranker: Reranker | None = None,
-        fusion_strategy: Literal["rrf", "weighted"] = "rrf",
-        vector_weight: float = 0.65,
-        lexical_weight: float = 0.35,
-        rrf_k: int = 60,
-        chunk_size: int = 500,
-        chunk_overlap: int = 80,
+        rerank_candidates: int = 20,
+        chunk_size: int = 400,
+        chunk_overlap: int = 60,
+        metrics: Metrics | None = None,
     ) -> None:
-        self.embedder: Embedder = embedder or LexicalHashBaseline(vector_size)
-        self.sparse_embedder: SparseEmbedder = sparse_embedder or LexicalSparseBaseline()
-        self.store: VectorStore = store or InMemoryVectorStore()
-        self.reranker: Reranker | None = reranker
-        self.fusion_strategy = fusion_strategy
-        self.vector_weight = vector_weight
-        self.lexical_weight = lexical_weight
-        self.rrf_k = rrf_k
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+        self.embedder = embedder
+        self.reranker = reranker
+        self.rerank_candidates = rerank_candidates
+        self._store = store
+        self._sparse_embedder = sparse_embedder
+        self._chunk_size = chunk_size
+        self._chunk_overlap = chunk_overlap
+        self._metrics = metrics or Metrics()
 
-    def upsert(self, documents: list[Document], chunk: bool = False) -> int:
-        """Index or replace documents (and their chunks) atomically without orphan chunks."""
-        expanded = self._expand_documents(documents, chunk=chunk)
-        if not expanded:
-            return 0
+    def upsert(self, documents: list[Document], *, chunk: bool = True) -> int:
+        """Index documents, replacing any previous version. Returns the number of chunks."""
+        chunks = [part for document in documents for part in self._split(document, chunk=chunk)]
+        texts = [part.text for part in chunks]
+        with self._metrics.stage("embed_documents"):
+            dense_vectors = self.embedder.embed_batch(texts)
+            sparse_vectors = self._sparse_embedder.embed_batch(texts)
+        self._store.replace(
+            [document.id for document in documents],
+            [
+                IndexedChunk(part, dense, sparse)
+                for part, dense, sparse in zip(chunks, dense_vectors, sparse_vectors, strict=True)
+            ],
+        )
+        return len(chunks)
 
-        texts = [doc.text for doc, _ in expanded]
-        dense_vectors = self.embedder.embed_batch(texts)
-        sparse_vectors = self.sparse_embedder.embed_batch(texts)
-
-        indexed = [
-            IndexedDocument(
-                document=doc,
-                parent_id=parent_id,
-                dense_vector=dense_vec,
-                sparse_vector=sparse_vec,
-            )
-            for (doc, parent_id), dense_vec, sparse_vec in zip(
-                expanded, dense_vectors, sparse_vectors, strict=True
-            )
-        ]
-
-        # Remove stale previous versions / orphan chunks for each incoming parent document ID
-        seen_parents: set[str] = set()
-        for doc in documents:
-            if doc.id not in seen_parents:
-                self.store.delete_by_parent(doc.id)
-                seen_parents.add(doc.id)
-
-        self.store.upsert(indexed)
-        return len(indexed)
-
-    def get(self, document_id: str) -> Document | None:
-        item = self.store.get(document_id)
-        return item.document if item is not None else None
+    def get(self, document_id: str) -> list[Chunk]:
+        return self._store.get(document_id)
 
     def delete(self, document_id: str) -> int:
-        """Delete a document or all chunks belonging to a parent document ID."""
-        return self.store.delete(document_id)
+        """Delete one chunk, or every chunk when given a document id."""
+        return self._store.delete(document_id)
 
     def search(
         self,
         query: str,
-        top_k: int = 5,
         *,
-        mode: Literal["hybrid", "dense", "sparse"] = "hybrid",
+        top_k: int = 5,
+        mode: SearchMode = "hybrid",
         filters: dict[str, str] | None = None,
-        min_score: float = 0.0,
         use_reranker: bool = True,
+        dense_vector: list[float] | None = None,
     ) -> list[SearchResult]:
-        dense_vec = self.embedder.embed_query(query)
-        sparse_vec = self.sparse_embedder.embed_query(query)
-        candidate_pool = (
-            max(top_k * 3, 15) if (use_reranker and self.reranker is not None) else top_k
-        )
-
-        hits = self.store.search(
-            query_text=query,
-            dense_vector=dense_vec,
-            sparse_vector=sparse_vec,
-            top_k=candidate_pool,
-            filters=filters,
-            mode=mode,
-            fusion_strategy=self.fusion_strategy,
-            vector_weight=self.vector_weight,
-            lexical_weight=self.lexical_weight,
-            rrf_k=self.rrf_k,
-        )
-        if not hits:
-            return []
-
-        candidates = [
+        """Return the `top_k` best chunks. Pass `dense_vector` to reuse a query embedding."""
+        reranker = self.reranker if use_reranker else None
+        if mode != "sparse" and dense_vector is None:
+            dense_vector = self.embedder.embed_query(query)
+        with self._metrics.stage("retrieve"):
+            hits = self._store.search(
+                dense_vector=dense_vector if mode != "sparse" else None,
+                sparse_vector=self._sparse_embedder.embed_query(query) if mode != "dense" else None,
+                top_k=max(top_k, self.rerank_candidates) if reranker is not None else top_k,
+                filters=filters,
+            )
+        results = [
             SearchResult(
-                id=hit.document.id,
-                text=hit.document.text,
+                id=hit.chunk.id,
+                text=hit.chunk.text,
                 score=hit.score,
-                metadata=hit.document.metadata,
+                metadata=hit.chunk.metadata,
                 scores=ScoreBreakdown(
-                    vector=hit.vector_score,
-                    lexical=hit.lexical_score,
-                    fused=hit.score,
+                    vector=hit.vector_score, lexical=hit.lexical_score, fused=hit.score
                 ),
             )
             for hit in hits
         ]
+        if reranker is None:
+            return results
+        with self._metrics.stage("rerank"):
+            return reranker.rerank(query, results, top_k)
 
-        if use_reranker and self.reranker is not None:
-            ranked = self.reranker.rerank(query, candidates, top_k=top_k)
-        else:
-            ranked = candidates[:top_k]
-
-        if min_score > 0.0:
-            ranked = [result for result in ranked if result.score >= min_score]
-        return ranked
-
-    @property
-    def document_count(self) -> int:
-        return self.store.count()
+    def count(self) -> int:
+        return self._store.count()
 
     def healthcheck(self) -> bool:
-        return self.store.healthcheck()
+        return self._store.healthcheck()
 
     def close(self) -> None:
-        self.store.close()
+        self._store.close()
 
-    def _expand_documents(
-        self, documents: list[Document], *, chunk: bool
-    ) -> list[tuple[Document, str]]:
-        expanded: list[tuple[Document, str]] = []
-        for doc in documents:
-            if not chunk:
-                expanded.append((doc, doc.id))
-                continue
-            parts = chunk_text(doc.text, self.chunk_size, self.chunk_overlap)
-            if len(parts) <= 1:
-                expanded.append((doc, doc.id))
-                continue
-            for idx, part in enumerate(parts):
-                metadata = {
-                    **doc.metadata,
-                    "parent_id": doc.id,
-                    "chunk_index": str(idx),
+    def _split(self, document: Document, *, chunk: bool) -> list[Chunk]:
+        parts = (
+            chunk_text(document.text, self._chunk_size, self._chunk_overlap)
+            if chunk
+            else [document.text]
+        )
+        if len(parts) == 1:
+            return [Chunk(document.id, document.id, parts[0], document.metadata)]
+        return [
+            Chunk(
+                id=f"{document.id}:chunk-{index}",
+                parent_id=document.id,
+                text=part,
+                metadata={
+                    **document.metadata,
+                    "parent_id": document.id,
+                    "chunk_index": str(index),
                     "total_chunks": str(len(parts)),
-                }
-                expanded.append(
-                    (Document(id=f"{doc.id}:chunk-{idx}", text=part, metadata=metadata), doc.id)
-                )
-        return expanded
+                },
+            )
+            for index, part in enumerate(parts)
+        ]

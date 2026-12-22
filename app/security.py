@@ -1,46 +1,86 @@
 import hmac
+import logging
+import math
 import re
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
+from ipaddress import ip_address
 from threading import RLock
-from typing import Any, Protocol
+from typing import Protocol
 from uuid import uuid4
 
-from fastapi import Header, HTTPException, Request, status
+from fastapi import HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader
+from pydantic import SecretStr
 from redis import Redis
+from redis.exceptions import RedisError
 
 from app.config import Settings
+from app.observability import Metrics
+from app.redis_client import build_redis_client
+from app.resilience import CircuitBreaker
 
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+logger = logging.getLogger(__name__)
+
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_IPV4_WITH_PORT_RE = re.compile(r"([0-9.]+):\d+")
 
 
 def sanitize_request_id(raw_value: str | None) -> str:
-    """Accept safe client-provided request IDs or mint a fresh UUID4 to prevent log injection."""
-    if raw_value and _REQUEST_ID_RE.match(raw_value):
+    """Accept a safe client-provided id or mint a new one, so it can go straight into logs."""
+    if raw_value and _REQUEST_ID_RE.fullmatch(raw_value):
         return raw_value
     return str(uuid4())
 
 
-def extract_client_ip(request: Request, *, trust_proxy_headers: bool = False) -> str:
-    """Resolve client IP with optional X-Forwarded-For support behind reverse proxies."""
-    if trust_proxy_headers:
-        forwarded = request.headers.get("X-Forwarded-For")
-        if forwarded:
-            first_hop = forwarded.split(",")[0].strip()
-            if first_hop:
-                return first_hop
-        real_ip = request.headers.get("X-Real-IP")
-        if real_ip and real_ip.strip():
-            return real_ip.strip()
-    return request.client.host if request.client else "unknown"
+def extract_client_ip(request: Request, *, trusted_hops: int = 0) -> str:
+    """Resolve the client address behind `trusted_hops` reverse proxies.
+
+    Each proxy appends the address it saw to X-Forwarded-For, so only the last `trusted_hops`
+    entries are reliable. Everything to their left was sent by the client and can be forged to
+    get a fresh rate limit on every request.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if trusted_hops == 0:
+        return peer
+    hops = ",".join(request.headers.getlist("X-Forwarded-For")).split(",")
+    if len(hops) < trusted_hops:
+        return peer
+    candidate = _IPV4_WITH_PORT_RE.sub(r"\1", hops[-trusted_hops].strip())
+    try:
+        return str(ip_address(candidate))
+    except ValueError:
+        return peer
+
+
+def build_api_key_dependency(expected: SecretStr | None) -> Callable[[str | None], None]:
+    """Return a dependency that enforces X-API-Key when a key is configured."""
+    scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+    def verify_api_key(provided: str | None = Security(scheme)) -> None:
+        if expected is None:
+            return
+        # Compared as bytes because compare_digest rejects non-ASCII strings.
+        if not hmac.compare_digest((provided or "").encode(), expected.get_secret_value().encode()):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or missing API key.")
+
+    return verify_api_key
+
+
+@dataclass(frozen=True)
+class RateLimitDecision:
+    allowed: bool
+    remaining: int = 0
+    retry_after: int = 0
 
 
 class RateLimiter(Protocol):
     @property
     def limit(self) -> int: ...
 
-    def allow(self, client_key: str) -> tuple[bool, int, int]: ...
+    def allow(self, client_key: str) -> RateLimitDecision: ...
 
     def healthcheck(self) -> bool: ...
 
@@ -48,7 +88,7 @@ class RateLimiter(Protocol):
 
 
 class InMemoryRateLimiter:
-    """Thread-safe sliding-window rate limiter with idle-bucket eviction (bounded memory)."""
+    """Sliding-window limiter local to this process, with bounded memory."""
 
     def __init__(
         self,
@@ -57,40 +97,29 @@ class InMemoryRateLimiter:
         max_clients: int = 10_000,
     ) -> None:
         self._limit = requests_per_minute
-        self.window_seconds = window_seconds
+        self._window_seconds = window_seconds
         self._max_clients = max_clients
         self._buckets: dict[str, deque[float]] = {}
         self._lock = RLock()
-        self._ops = 0
 
     @property
     def limit(self) -> int:
         return self._limit
 
-    def allow(self, client_key: str) -> tuple[bool, int, int]:
+    def allow(self, client_key: str) -> RateLimitDecision:
         now = time.monotonic()
-        cutoff = now - self.window_seconds
+        cutoff = now - self._window_seconds
         with self._lock:
-            self._ops += 1
-            if self._ops % 128 == 0 or len(self._buckets) > self._max_clients:
-                self._prune_idle_buckets(cutoff)
-
+            if client_key not in self._buckets and len(self._buckets) >= self._max_clients:
+                self._evict(cutoff)
             bucket = self._buckets.setdefault(client_key, deque())
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
-
             if len(bucket) >= self._limit:
-                retry_after = max(1, int(self.window_seconds - (now - bucket[0])) + 1)
-                return False, 0, retry_after
-
+                retry_after = math.ceil(self._window_seconds - (now - bucket[0]))
+                return RateLimitDecision(allowed=False, retry_after=max(1, retry_after))
             bucket.append(now)
-            remaining = max(0, self._limit - len(bucket))
-            return True, remaining, 0
-
-    def _prune_idle_buckets(self, cutoff: float) -> None:
-        stale = [key for key, bucket in self._buckets.items() if not bucket or bucket[-1] <= cutoff]
-        for key in stale:
-            self._buckets.pop(key, None)
+            return RateLimitDecision(allowed=True, remaining=self._limit - len(bucket))
 
     def healthcheck(self) -> bool:
         return True
@@ -98,106 +127,88 @@ class InMemoryRateLimiter:
     def close(self) -> None:
         return None
 
+    def _evict(self, cutoff: float) -> None:
+        """Drop idle clients, or the oldest tracked ones when every client is active."""
+        for key in [key for key, bucket in self._buckets.items() if bucket[-1] <= cutoff]:
+            del self._buckets[key]
+        while len(self._buckets) >= self._max_clients:
+            del self._buckets[next(iter(self._buckets))]
+
 
 class RedisRateLimiter:
-    """Distributed Redis sorted-set sliding-window rate limiter safe across workers/replicas."""
+    """Sliding-window limiter shared by every replica through a Redis sorted set.
+
+    While Redis is unreachable it falls back to a local window. Requests keep flowing and each
+    replica still enforces the limit on its own.
+    """
 
     def __init__(
         self,
-        host: str = "localhost",
-        port: int = 6379,
-        db: int = 0,
-        password: str | None = None,
+        client: Redis,
+        *,
         requests_per_minute: int = 120,
         window_seconds: float = 60.0,
-        namespace: str = "rag:rl",
-        client: Any | None = None,
+        namespace: str = "rag:rate",
+        metrics: Metrics | None = None,
     ) -> None:
+        self._client = client
         self._limit = requests_per_minute
-        self.window_seconds = window_seconds
+        self._window_seconds = window_seconds
         self._namespace = namespace
-        self._client = (
-            client
-            if client is not None
-            else Redis(
-                host=host,
-                port=port,
-                db=db,
-                password=password,
-                decode_responses=True,
-                socket_connect_timeout=2,
-                socket_timeout=2,
-            )
-        )
+        self._metrics = metrics or Metrics()
+        self._breaker = CircuitBreaker()
+        self._fallback = InMemoryRateLimiter(requests_per_minute, window_seconds)
 
     @property
     def limit(self) -> int:
         return self._limit
 
-    def allow(self, client_key: str) -> tuple[bool, int, int]:
-        now_ms = int(time.time() * 1000)
-        window_ms = int(self.window_seconds * 1000)
-        cutoff_ms = now_ms - window_ms
-        redis_key = f"{self._namespace}:{client_key}"
-        member = f"{now_ms}:{uuid4().hex[:8]}"
+    def allow(self, client_key: str) -> RateLimitDecision:
+        if not self._breaker.is_open:
+            try:
+                return self._allow(client_key)
+            except RedisError as exc:
+                self._breaker.trip()
+                self._metrics.dependency_errors.labels(dependency="rate_limiter").inc()
+                logger.warning("rate_limiter_degraded", extra={"error": type(exc).__name__})
+        return self._fallback.allow(client_key)
 
+    def _allow(self, client_key: str) -> RateLimitDecision:
+        now_ms = time.time_ns() // 1_000_000
+        window_ms = int(self._window_seconds * 1000)
+        key = f"{self._namespace}:{client_key}"
+        member = f"{now_ms}:{uuid4().hex}"
+
+        # Each request registers itself and reads its position in a single transaction. Reading
+        # the count first and adding afterwards would let concurrent requests exceed the limit.
         pipe = self._client.pipeline(transaction=True)
-        pipe.zremrangebyscore(redis_key, 0, cutoff_ms)
-        pipe.zcard(redis_key)
-        _, current_count = pipe.execute()
+        pipe.zremrangebyscore(key, 0, now_ms - window_ms)
+        pipe.zadd(key, {member: now_ms})
+        pipe.zcard(key)
+        pipe.zrange(key, 0, 0, withscores=True)
+        pipe.pexpire(key, window_ms)
+        _, _, count, oldest, _ = pipe.execute()
+        if count <= self._limit:
+            return RateLimitDecision(allowed=True, remaining=self._limit - count)
 
-        if int(current_count) >= self._limit:
-            oldest = self._client.zrange(redis_key, 0, 0, withscores=True)
-            if isinstance(oldest, list) and oldest:
-                oldest_ms = int(oldest[0][1])
-                retry_after = max(1, int((window_ms - (now_ms - oldest_ms)) / 1000) + 1)
-            else:
-                retry_after = 1
-            return False, 0, retry_after
-
-        write_pipe = self._client.pipeline(transaction=True)
-        write_pipe.zadd(redis_key, {member: now_ms})
-        write_pipe.pexpire(redis_key, window_ms + 1000)
-        write_pipe.execute()
-
-        remaining = max(0, self._limit - int(current_count) - 1)
-        return True, remaining, 0
+        self._client.zrem(key, member)
+        retry_after = math.ceil((oldest[0][1] + window_ms - now_ms) / 1000)
+        return RateLimitDecision(allowed=False, retry_after=max(1, retry_after))
 
     def healthcheck(self) -> bool:
         try:
             return bool(self._client.ping())
-        except Exception:
+        except RedisError:
             return False
 
     def close(self) -> None:
-        try:
-            self._client.close()
-        except Exception:
-            return None
+        self._client.close()
 
 
-def build_rate_limiter(settings: Settings) -> RateLimiter:
+def build_rate_limiter(settings: Settings, metrics: Metrics) -> RateLimiter:
+    limit = settings.rate_limit_requests_per_minute
     if settings.rate_limit_backend == "redis":
         return RedisRateLimiter(
-            host=settings.redis_host,
-            port=settings.redis_port,
-            db=settings.redis_db,
-            password=settings.redis_password,
-            requests_per_minute=settings.rate_limit_requests_per_minute,
+            build_redis_client(settings), requests_per_minute=limit, metrics=metrics
         )
-    return InMemoryRateLimiter(requests_per_minute=settings.rate_limit_requests_per_minute)
-
-
-def build_api_key_dependency(expected_api_key: str | None) -> Callable[[str | None], None]:
-    """Return a FastAPI dependency enforcing X-API-Key when configured."""
-
-    def verify_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
-        if not expected_api_key:
-            return
-        if not x_api_key or not hmac.compare_digest(x_api_key, expected_api_key):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing API key.",
-            )
-
-    return verify_api_key
+    return InMemoryRateLimiter(limit)

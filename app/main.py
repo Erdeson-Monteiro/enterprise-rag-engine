@@ -1,8 +1,9 @@
 import json
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Annotated, Any
 
 from fastapi import (
     Depends,
@@ -15,58 +16,82 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
+from pydantic import ValidationError
 
+from app import __version__
 from app.cache import SemanticCache, build_semantic_cache
 from app.config import Settings, get_settings
 from app.embeddings import Embedder, SparseEmbedder, build_embedder, build_sparse_embedder
-from app.generation import LLMProvider, RAGPipeline, build_llm_provider
-from app.ingestion import UnsupportedFileError, extract_text_from_file
-from app.observability import MetricsRegistry, configure_logging
+from app.generation import SYSTEM_PROMPT, LLMProvider, build_llm_provider
+from app.ingestion import (
+    DocumentTooLargeError,
+    UnreadableFileError,
+    UnsupportedFileError,
+    extract_text,
+)
+from app.middleware import RequestContextMiddleware
+from app.observability import Metrics, configure_logging, request_id_var
+from app.pipeline import RAGPipeline
 from app.reranker import Reranker, build_reranker
+from app.resilience import DependencyError
 from app.retrieval import HybridSearchEngine
 from app.schemas import (
+    CHUNK_METADATA_KEYS,
+    MAX_INGEST_CHARS,
     AskRequest,
     AskResponse,
     CacheClearResponse,
+    ChunkResponse,
     DeleteDocumentResponse,
     Document,
     DocumentResponse,
+    ErrorResponse,
     HealthResponse,
     IngestRequest,
     IngestResponse,
     SearchRequest,
     SearchResponse,
 )
-from app.security import (
-    RateLimiter,
-    build_api_key_dependency,
-    build_rate_limiter,
-    extract_client_ip,
-    sanitize_request_id,
-)
+from app.security import RateLimiter, build_api_key_dependency, build_rate_limiter
 from app.stores import VectorStore, build_vector_store
 
+logger = logging.getLogger(__name__)
 
-@dataclass
+_DESCRIPTION = (
+    "Hybrid dense + BM25 retrieval on Qdrant, cross-encoder reranking, semantic caching and "
+    "answers with citations."
+)
+
+
+@dataclass(frozen=True)
 class AppRuntime:
-    settings: Settings
-    embedder: Embedder
-    sparse_embedder: SparseEmbedder
-    store: VectorStore
-    cache: SemanticCache
-    reranker: Reranker | None
-    llm: LLMProvider
+    """Everything a request needs, built once at startup."""
+
     engine: HybridSearchEngine
-    rag_pipeline: RAGPipeline
+    pipeline: RAGPipeline
+    cache: SemanticCache
     rate_limiter: RateLimiter
-    metrics: MetricsRegistry
+    metrics: Metrics
+    backends: dict[str, str]
+    closeables: tuple[Any, ...]
 
     def close(self) -> None:
-        self.engine.close()
-        self.cache.close()
-        self.rate_limiter.close()
+        for resource in self.closeables:
+            close = getattr(resource, "close", None)
+            if close is not None:
+                close()
+
+
+def get_runtime(request: Request) -> AppRuntime:
+    runtime: AppRuntime = request.app.state.runtime
+    return runtime
+
+
+Runtime = Annotated[AppRuntime, Depends(get_runtime)]
 
 
 def create_app(
@@ -77,381 +102,340 @@ def create_app(
     store: VectorStore | None = None,
     cache: SemanticCache | None = None,
     reranker: Reranker | None = None,
-    llm_provider: LLMProvider | None = None,
+    llm: LLMProvider | None = None,
     rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
-    active_settings = settings or get_settings()
-    logger = configure_logging(active_settings.log_level)
-    require_api_key = build_api_key_dependency(active_settings.api_key)
+    """Build the application. Components not given are built from the settings at startup."""
+    active = settings or get_settings()
+    configure_logging(active.log_level)
 
-    def _build_runtime() -> AppRuntime:
-        active_embedder = embedder or build_embedder(active_settings)
-        active_sparse = sparse_embedder or build_sparse_embedder(active_settings)
-        active_store = store or build_vector_store(
-            active_settings, vector_size=active_embedder.dimension
-        )
-        active_reranker = reranker if reranker is not None else build_reranker(active_settings)
-        active_cache = cache or build_semantic_cache(active_settings, active_embedder)
-        active_llm = llm_provider or build_llm_provider(active_settings)
-        active_rate_limiter = rate_limiter or build_rate_limiter(active_settings)
-        metrics = MetricsRegistry()
-
+    def build_runtime() -> AppRuntime:
+        metrics = Metrics()
+        dense = embedder or build_embedder(active)
+        sparse = sparse_embedder or build_sparse_embedder(active)
+        ranker = reranker or build_reranker(active)
+        generator = llm or build_llm_provider(active)
+        backends = {
+            "vector_store": active.vector_store_backend,
+            "cache": active.cache_backend,
+            "rate_limit": active.rate_limit_backend,
+            "embeddings": dense.provider_name,
+            "sparse": sparse.provider_name,
+            "reranker": ranker.provider_name if ranker is not None else "none",
+            "llm": generator.name,
+            "fusion": active.fusion_strategy,
+        }
         engine = HybridSearchEngine(
-            vector_size=active_embedder.dimension,
-            embedder=active_embedder,
-            sparse_embedder=active_sparse,
-            store=active_store,
-            reranker=active_reranker,
-            fusion_strategy=active_settings.fusion_strategy,
-            vector_weight=active_settings.hybrid_vector_weight,
-            lexical_weight=active_settings.hybrid_lexical_weight,
-            rrf_k=active_settings.rrf_k,
-            chunk_size=active_settings.chunk_size,
-            chunk_overlap=active_settings.chunk_overlap,
-        )
-        rag_pipeline = RAGPipeline(
-            engine=engine,
-            cache=active_cache,
-            llm=active_llm,
+            store=store
+            or build_vector_store(
+                active, vector_size=dense.dimension, embedding_model=dense.provider_name
+            ),
+            embedder=dense,
+            sparse_embedder=sparse,
+            reranker=ranker,
+            rerank_candidates=active.rerank_candidates,
+            chunk_size=active.chunk_size,
+            chunk_overlap=active.chunk_overlap,
             metrics=metrics,
         )
+        semantic_cache = cache or build_semantic_cache(
+            active,
+            vector_size=dense.dimension,
+            fingerprint=_pipeline_fingerprint(active, backends),
+            metrics=metrics,
+        )
+        limiter = rate_limiter or build_rate_limiter(active, metrics)
         return AppRuntime(
-            settings=active_settings,
-            embedder=active_embedder,
-            sparse_embedder=active_sparse,
-            store=active_store,
-            cache=active_cache,
-            reranker=active_reranker,
-            llm=active_llm,
             engine=engine,
-            rag_pipeline=rag_pipeline,
-            rate_limiter=active_rate_limiter,
+            pipeline=RAGPipeline(
+                engine=engine,
+                cache=semantic_cache,
+                llm=generator,
+                metrics=metrics,
+                ask_min_score=active.ask_min_score,
+            ),
+            cache=semantic_cache,
+            rate_limiter=limiter,
             metrics=metrics,
+            backends=backends,
+            closeables=(engine, semantic_cache, limiter, dense, generator),
         )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        runtime = _build_runtime()
-        app.state.runtime = runtime
+        app.state.runtime = build_runtime()
+        logger.info("startup_complete", extra={"backends": app.state.runtime.backends})
         try:
             yield
         finally:
-            runtime.close()
+            app.state.runtime.close()
 
-    def get_runtime(request: Request) -> AppRuntime:
-        runtime: AppRuntime | None = getattr(request.app.state, "runtime", None)
-        if runtime is None:
-            runtime = _build_runtime()
-            request.app.state.runtime = runtime
-        return runtime
-
-    application = FastAPI(
-        title=active_settings.app_name,
-        version=active_settings.app_version,
-        description=(
-            "Hybrid dense+sparse retrieval (Qdrant native RRF), Cross-Encoder reranking, "
-            "RediSearch HNSW semantic caching, document upload, and streaming RAG API."
-        ),
-        docs_url="/docs",
-        redoc_url="/redoc",
+    app = FastAPI(
+        title=active.app_name,
+        version=__version__,
+        description=_DESCRIPTION,
         lifespan=lifespan,
+        license_info={"name": "MIT", "identifier": "MIT"},
     )
-
-    application.add_middleware(
+    # The last middleware added runs first, so 429 and 500 responses also carry CORS headers.
+    app.add_middleware(RequestContextMiddleware, settings=active)
+    app.add_middleware(
         CORSMiddleware,
-        allow_origins=active_settings.cors_origins,
+        allow_origins=active.cors_origins,
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["*"],
+        expose_headers=[
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-Request-ID",
+        ],
+    )
+    app.add_exception_handler(DependencyError, _handle_dependency_error)
+    _register_operations(app, active)
+    _register_api(app, active)
+    return app
+
+
+def _pipeline_fingerprint(settings: Settings, backends: dict[str, str]) -> str:
+    """Identify what shapes a cached result, so a config change never reuses old entries."""
+    options = settings.model_dump(
+        include={
+            "fusion_strategy",
+            "rrf_k",
+            "hybrid_vector_weight",
+            "hybrid_lexical_weight",
+            "rerank_candidates",
+            "llm_temperature",
+            "qdrant_collection",
+        }
+    )
+    return json.dumps([backends, options, SYSTEM_PROMPT], sort_keys=True)
+
+
+async def _handle_dependency_error(request: Request, exc: Exception) -> JSONResponse:
+    dependency = getattr(exc, "dependency", "unknown")
+    get_runtime(request).metrics.dependency_errors.labels(dependency=dependency).inc()
+    logger.warning("dependency_error", extra={"error": str(exc)})
+    return JSONResponse(
+        {"detail": str(exc), "request_id": request_id_var.get()},
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        headers={"Retry-After": "5"},
     )
 
-    @application.middleware("http")
-    async def request_context_and_rate_limit(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        request_id = sanitize_request_id(request.headers.get("X-Request-ID"))
-        started = time.perf_counter()
-        runtime = get_runtime(request)
-        path = request.url.path
 
-        if path not in {"/health", "/metrics"}:
-            client_ip = extract_client_ip(
-                request, trust_proxy_headers=active_settings.trust_proxy_headers
-            )
-            allowed, remaining, retry_after = runtime.rate_limiter.allow(client_ip)
-            if not allowed:
-                duration_s = time.perf_counter() - started
-                runtime.metrics.record_http_request(request.method, path, 429, duration_s)
-                return JSONResponse(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    content={"detail": "Rate limit exceeded. Retry later."},
-                    headers={
-                        "X-Request-ID": request_id,
-                        "Retry-After": str(retry_after),
-                        "X-RateLimit-Limit": str(runtime.rate_limiter.limit),
-                        "X-RateLimit-Remaining": "0",
-                    },
-                )
-        else:
-            remaining = runtime.rate_limiter.limit
+def _register_operations(app: FastAPI, settings: Settings) -> None:
+    @app.get("/", include_in_schema=False)
+    async def root() -> RedirectResponse:
+        return RedirectResponse("/docs")
 
-        response: Response = await call_next(request)
-        duration_s = time.perf_counter() - started
-        duration_ms = round(duration_s * 1000, 2)
+    @app.get("/health/live", tags=["operations"])
+    async def liveness() -> dict[str, str]:
+        """Tell whether the process is up. Checks no dependency."""
+        return {"status": "ok"}
 
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-RateLimit-Limit"] = str(runtime.rate_limiter.limit)
-        response.headers["X-RateLimit-Remaining"] = str(remaining)
-
-        runtime.metrics.record_http_request(request.method, path, response.status_code, duration_s)
-        logger.info(
-            "http_request",
-            extra={
-                "request_id": request_id,
-                "method": request.method,
-                "path": path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-            },
-        )
-        return response
-
-    @application.get("/health", response_model=HealthResponse, tags=["operations"])
-    def health(runtime: AppRuntime = Depends(get_runtime)) -> HealthResponse:
-        vector_ok = runtime.engine.healthcheck()
-        cache_ok = runtime.cache.healthcheck()
-        rate_limit_ok = runtime.rate_limiter.healthcheck()
-        overall = "ok" if (vector_ok and cache_ok and rate_limit_ok) else "degraded"
+    @app.get(
+        "/health",
+        response_model=HealthResponse,
+        responses={503: {"model": HealthResponse, "description": "Vector store unavailable"}},
+        tags=["operations"],
+    )
+    def readiness(response: Response, runtime: Runtime) -> HealthResponse:
+        """Report dependencies. Only the vector store is essential; the others can degrade."""
+        dependencies = {
+            "vector_store": runtime.engine.healthcheck(),
+            "cache": runtime.cache.healthcheck(),
+            "rate_limit": runtime.rate_limiter.healthcheck(),
+        }
+        chunks = _count_chunks(runtime) if dependencies["vector_store"] else None
+        if chunks is None:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return HealthResponse(
-            status=overall,
-            version=runtime.settings.app_version,
-            environment=runtime.settings.app_env,
-            indexed_documents=runtime.engine.document_count,
-            backends={
-                "vector_store": runtime.settings.vector_store_backend,
-                "cache": runtime.settings.cache_backend,
-                "rate_limit": runtime.settings.rate_limit_backend,
-                "embeddings": runtime.embedder.provider_name,
-                "sparse": runtime.sparse_embedder.provider_name,
-                "reranker": runtime.reranker.provider_name if runtime.reranker else "none",
-                "llm": runtime.llm.name,
-                "fusion": runtime.settings.fusion_strategy,
-            },
-            dependencies={
-                "vector_store": vector_ok,
-                "cache": cache_ok,
-                "rate_limit": rate_limit_ok,
-            },
+            status="unavailable"
+            if chunks is None
+            else ("ok" if all(dependencies.values()) else "degraded"),
+            version=__version__,
+            environment=settings.app_env,
+            indexed_chunks=chunks,
+            backends=runtime.backends,
+            dependencies=dependencies,
         )
 
-    @application.get("/metrics", response_class=PlainTextResponse, tags=["operations"])
-    def prometheus_metrics(runtime: AppRuntime = Depends(get_runtime)) -> PlainTextResponse:
-        body = runtime.metrics.render_prometheus(
-            indexed_documents=runtime.engine.document_count,
-            search_cache_hits=runtime.cache.search_hits,
-            search_cache_misses=runtime.cache.search_misses,
-            ask_cache_hits=runtime.cache.ask_hits,
-            ask_cache_misses=runtime.cache.ask_misses,
-        )
-        return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4")
+    @app.get("/metrics", tags=["operations"])
+    def metrics(runtime: Runtime) -> Response:
+        """Prometheus metrics. They stay available while the vector store is down."""
+        chunks = _count_chunks(runtime)
+        runtime.metrics.vector_store_up.set(chunks is not None)
+        if chunks is not None:
+            runtime.metrics.indexed_chunks.set(chunks)
+        return Response(runtime.metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
-    @application.post(
+
+def _register_api(app: FastAPI, settings: Settings) -> None:
+    protected: dict[str, Any] = {
+        "dependencies": [Depends(build_api_key_dependency(settings.api_key))],
+        "responses": {
+            401: {"model": ErrorResponse, "description": "Invalid or missing API key"},
+            429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+            503: {"model": ErrorResponse, "description": "A dependency is unavailable"},
+        },
+    }
+
+    @app.post(
         "/documents",
         response_model=IngestResponse,
         status_code=status.HTTP_201_CREATED,
         tags=["documents"],
-        dependencies=[Depends(require_api_key)],
+        **protected,
     )
-    def ingest(
-        request: IngestRequest, runtime: AppRuntime = Depends(get_runtime)
-    ) -> IngestResponse:
-        chunks_created = runtime.engine.upsert(request.documents, chunk=request.chunk)
-        runtime.cache.clear()
-        runtime.metrics.increment("rag_ingest_documents_total", len(request.documents))
-        runtime.metrics.increment("rag_ingest_chunks_total", chunks_created)
-        return IngestResponse(
-            ingested=len(request.documents),
-            chunks_created=chunks_created,
-            total_documents=runtime.engine.document_count,
-        )
+    def ingest(request: IngestRequest, runtime: Runtime) -> IngestResponse:
+        """Index documents, replacing the previous version of the ones that already exist."""
+        return _ingest(runtime, request.documents, chunk=request.chunk)
 
-    @application.post(
+    # A plain `def` runs in the thread pool, so parsing and embedding never block the event loop.
+    @app.post(
         "/documents/upload",
         response_model=IngestResponse,
         status_code=status.HTTP_201_CREATED,
         tags=["documents"],
-        dependencies=[Depends(require_api_key)],
+        **protected,
     )
-    async def upload_document(
-        file: UploadFile = File(...),
-        document_id: str | None = Form(default=None),
-        metadata_json: str = Form(default="{}"),
-        chunk: bool = Form(default=True),
-        runtime: AppRuntime = Depends(get_runtime),
+    def upload_document(
+        runtime: Runtime,
+        file: Annotated[UploadFile, File(description="PDF, Markdown or plain text.")],
+        document_id: Annotated[str | None, Form(description="Defaults to the file name.")] = None,
+        metadata_json: Annotated[str, Form(description="JSON object of string values.")] = "{}",
+        chunk: Annotated[bool, Form()] = True,
     ) -> IngestResponse:
+        """Extract the text of a file and index it."""
         filename = file.filename or "upload.txt"
-        raw_bytes = await file.read()
-        if len(raw_bytes) > runtime.settings.max_upload_bytes:
+        content = file.file.read(settings.max_upload_bytes + 1)
+        if len(content) > settings.max_upload_bytes:
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File exceeds max size of {runtime.settings.max_upload_bytes} bytes.",
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                f"The file exceeds {settings.max_upload_bytes} bytes.",
             )
-
         try:
-            extracted_text = extract_text_from_file(filename, raw_bytes)
+            text = extract_text(filename, content, max_chars=MAX_INGEST_CHARS)
         except UnsupportedFileError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail=str(exc),
-            ) from exc
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(exc)) from exc
+        except DocumentTooLargeError as exc:
+            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
+        except UnreadableFileError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+        metadata = {"filename": filename, **_parse_metadata(metadata_json)}
         try:
-            parsed_meta = json.loads(metadata_json)
-            if not isinstance(parsed_meta, dict):
-                raise ValueError("metadata_json must be a JSON object")
-            metadata = {str(k): str(v) for k, v in parsed_meta.items()}
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Invalid metadata_json: {exc}",
+            document = Document(id=document_id or filename, text=text, metadata=metadata)
+        except ValidationError as exc:
+            raise RequestValidationError(
+                exc.errors(include_url=False, include_context=False)
             ) from exc
+        return _ingest(runtime, [document], chunk=chunk)
 
-        metadata.setdefault("filename", filename)
-        resolved_id = (document_id or filename).strip()
-        document = Document(id=resolved_id, text=extracted_text, metadata=metadata)
-        chunks_created = runtime.engine.upsert([document], chunk=chunk)
-        runtime.cache.clear()
-        runtime.metrics.increment("rag_ingest_documents_total", 1)
-        runtime.metrics.increment("rag_ingest_chunks_total", chunks_created)
-        return IngestResponse(
-            ingested=1,
-            chunks_created=chunks_created,
-            total_documents=runtime.engine.document_count,
-        )
-
-    @application.get(
-        "/documents/{document_id}",
+    # The `path` converter accepts ids with slashes, such as "handbook/security.md".
+    @app.get(
+        "/documents/{document_id:path}",
         response_model=DocumentResponse,
         tags=["documents"],
-        dependencies=[Depends(require_api_key)],
+        **protected,
     )
-    def get_document(
-        document_id: str, runtime: AppRuntime = Depends(get_runtime)
-    ) -> DocumentResponse:
-        doc = runtime.engine.get(document_id)
-        if doc is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Document '{document_id}' not found.",
-            )
-        return DocumentResponse(id=doc.id, text=doc.text, metadata=doc.metadata)
+    def get_document(document_id: str, runtime: Runtime) -> DocumentResponse:
+        """Return a document with all its chunks, or a single chunk when given a chunk id."""
+        chunks = runtime.engine.get(document_id)
+        if not chunks:
+            raise _not_found(document_id)
+        metadata = chunks[0].metadata
+        if chunks[0].id != document_id:
+            metadata = {k: v for k, v in metadata.items() if k not in CHUNK_METADATA_KEYS}
+        return DocumentResponse(
+            id=document_id,
+            metadata=metadata,
+            chunks=[ChunkResponse(id=chunk.id, text=chunk.text) for chunk in chunks],
+        )
 
-    @application.delete(
-        "/documents/{document_id}",
+    @app.delete(
+        "/documents/{document_id:path}",
         response_model=DeleteDocumentResponse,
         tags=["documents"],
-        dependencies=[Depends(require_api_key)],
+        **protected,
     )
-    def delete_document(
-        document_id: str, runtime: AppRuntime = Depends(get_runtime)
-    ) -> DeleteDocumentResponse:
-        deleted_chunks = runtime.engine.delete(document_id)
-        if deleted_chunks == 0:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Document '{document_id}' not found.",
-            )
-        runtime.cache.clear()
+    def delete_document(document_id: str, runtime: Runtime) -> DeleteDocumentResponse:
+        """Delete a document with all its chunks, or a single chunk when given a chunk id."""
+        try:
+            deleted = runtime.engine.delete(document_id)
+        finally:
+            # Whatever the outcome: a deletion that timed out may still finish, and the retry
+            # that finds nothing left to delete is the last chance to drop cached copies.
+            runtime.cache.invalidate()
+        if deleted == 0:
+            raise _not_found(document_id)
         return DeleteDocumentResponse(
-            id=document_id,
-            deleted=True,
-            deleted_chunks=deleted_chunks,
-            total_documents=runtime.engine.document_count,
+            id=document_id, deleted_chunks=deleted, total_chunks=runtime.engine.count()
         )
 
-    @application.post(
-        "/search",
-        response_model=SearchResponse,
-        tags=["search"],
-        dependencies=[Depends(require_api_key)],
-    )
-    def search(
-        request: SearchRequest, runtime: AppRuntime = Depends(get_runtime)
-    ) -> SearchResponse:
-        started = time.perf_counter()
-        runtime.metrics.increment("rag_search_queries_total")
+    @app.post("/search", response_model=SearchResponse, tags=["search"], **protected)
+    def search(request: SearchRequest, runtime: Runtime) -> SearchResponse:
+        """Return the most relevant chunks with a score per signal."""
+        return runtime.pipeline.search(request)
 
-        cached = runtime.cache.get_search(
-            request.query,
-            mode=request.mode,
-            filters=request.filters,
-            use_reranker=request.use_reranker,
-        )
-        if cached is not None:
-            filtered = [item for item in cached if item.score >= request.min_score][: request.top_k]
-            return SearchResponse(
-                results=filtered,
-                cache_hit=True,
-                latency_ms=round((time.perf_counter() - started) * 1000, 3),
-            )
+    @app.post("/ask", response_model=AskResponse, tags=["rag"], **protected)
+    def ask(request: AskRequest, runtime: Runtime) -> AskResponse:
+        """Answer a question with citations to the indexed documents."""
+        return runtime.pipeline.ask(request)
 
-        results = runtime.engine.search(
-            request.query,
-            top_k=100,
-            mode=request.mode,
-            filters=request.filters,
-            min_score=0.0,
-            use_reranker=request.use_reranker,
-        )
-        runtime.cache.set_search(
-            request.query,
-            results,
-            mode=request.mode,
-            filters=request.filters,
-            use_reranker=request.use_reranker,
-        )
-        filtered = [item for item in results if item.score >= request.min_score][: request.top_k]
-        return SearchResponse(
-            results=filtered,
-            cache_hit=False,
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
-        )
-
-    @application.post(
-        "/ask",
-        response_model=AskResponse,
-        tags=["rag"],
-        dependencies=[Depends(require_api_key)],
-    )
-    def ask(request: AskRequest, runtime: AppRuntime = Depends(get_runtime)) -> AskResponse:
-        runtime.metrics.increment("rag_ask_queries_total")
-        return runtime.rag_pipeline.ask(request)
-
-    @application.post(
-        "/ask/stream",
-        tags=["rag"],
-        dependencies=[Depends(require_api_key)],
-    )
-    def ask_stream(
-        request: AskRequest, runtime: AppRuntime = Depends(get_runtime)
-    ) -> StreamingResponse:
-        runtime.metrics.increment("rag_ask_queries_total")
+    @app.post("/ask/stream", response_class=StreamingResponse, tags=["rag"], **protected)
+    def ask_stream(request: AskRequest, runtime: Runtime) -> StreamingResponse:
+        """Answer as Server-Sent Events: `sources`, `token` (repeated) and `done` or `error`."""
         return StreamingResponse(
-            runtime.rag_pipeline.ask_stream(request),
+            runtime.pipeline.ask_stream(request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @application.delete(
-        "/cache",
-        response_model=CacheClearResponse,
-        tags=["operations"],
-        dependencies=[Depends(require_api_key)],
-    )
-    def clear_cache(runtime: AppRuntime = Depends(get_runtime)) -> CacheClearResponse:
-        runtime.cache.clear()
+    @app.delete("/cache", response_model=CacheClearResponse, tags=["operations"], **protected)
+    def clear_cache(runtime: Runtime) -> CacheClearResponse:
+        """Make every cached result unreachable. Entries are freed when their TTL expires."""
+        runtime.cache.invalidate()
         return CacheClearResponse(cleared=True)
 
-    return application
+
+def _ingest(runtime: AppRuntime, documents: list[Document], *, chunk: bool) -> IngestResponse:
+    try:
+        created = runtime.engine.upsert(documents, chunk=chunk)
+    finally:
+        # Also after a failure, because part of the documents may already have been replaced.
+        runtime.cache.invalidate()
+    runtime.metrics.ingested_documents.inc(len(documents))
+    runtime.metrics.ingested_chunks.inc(created)
+    return IngestResponse(
+        ingested=len(documents), chunks_created=created, total_chunks=runtime.engine.count()
+    )
+
+
+def _parse_metadata(raw: str) -> dict[str, str]:
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "metadata_json is not valid JSON."
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "metadata_json must be a JSON object."
+        )
+    return {str(key): str(value) for key, value in parsed.items()}
+
+
+def _count_chunks(runtime: AppRuntime) -> int | None:
+    try:
+        return runtime.engine.count()
+    except DependencyError:
+        return None
+
+
+def _not_found(document_id: str) -> HTTPException:
+    return HTTPException(status.HTTP_404_NOT_FOUND, f"Document '{document_id}' not found.")
 
 
 app = create_app()

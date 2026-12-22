@@ -1,28 +1,35 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
+from tests.doubles import offline_settings
+
+ClientFactory = Callable[..., TestClient]
+
+
+@pytest.fixture(autouse=True)
+def _ignore_local_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
 
 
 @pytest.fixture
-def settings() -> Settings:
-    return Settings(
-        app_env="test",
-        vector_store_backend="memory",
-        cache_backend="memory",
-        rate_limit_backend="memory",
-        embedding_provider="lexical_hash",
-        sparse_provider="lexical_tf",
-        reranker_provider="lexical",
-        llm_provider="extractive",
-        rate_limit_requests_per_minute=1000,
-    )
+def make_client() -> Iterator[ClientFactory]:
+    """Start applications with the given components and stop them after the test."""
+    with ExitStack() as running:
+
+        def factory(settings: Settings | None = None, **components: Any) -> TestClient:
+            app = create_app(settings or offline_settings(), **components)
+            return running.enter_context(TestClient(app, raise_server_exceptions=False))
+
+        yield factory
 
 
 @pytest.fixture
-def client(settings: Settings) -> Iterator[TestClient]:
-    with TestClient(create_app(settings=settings)) as test_client:
-        yield test_client
+def client(make_client: ClientFactory) -> TestClient:
+    return make_client()
