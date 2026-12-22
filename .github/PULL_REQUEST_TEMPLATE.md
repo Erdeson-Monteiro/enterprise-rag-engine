@@ -1,21 +1,14 @@
-## Descrição
+## O que muda e por quê
 
-Descreva de forma objetiva o problema resolvido ou a funcionalidade adicionada.
+<!-- Explique o problema e a solução. Se houver uma issue, cite o número. -->
 
-## Tipo de mudança
+## Como foi testado
 
-- [ ] Correção de bug (`fix`)
-- [ ] Nova funcionalidade (`feat`)
-- [ ] Refatoração (`refactor`)
-- [ ] Testes ou avaliação (`test`)
-- [ ] Documentação (`docs`)
-- [ ] Infraestrutura / CI (`chore`)
+<!-- Se mudou busca, reranking ou cache, cole o resultado de `make eval` antes e depois. -->
 
-## Checklist de qualidade
+## Checklist
 
-- [ ] `ruff check .` e `ruff format --check .` passando
-- [ ] `mypy app` passando sem erros
-- [ ] `pytest --cov=app` passando (>= 85% de cobertura)
-- [ ] `python -m eval.evaluate` verificado (se alterou retrieval/reranking)
-- [ ] Documentação atualizada (quando aplicável)
-- [ ] Nenhum segredo ou `.env` incluído no diff
+- [ ] `make check` passa
+- [ ] Há um teste que falha sem esta mudança
+- [ ] A documentação e o `CHANGELOG.md` foram atualizados, se for o caso
+- [ ] Não há segredos nem dados reais no diff

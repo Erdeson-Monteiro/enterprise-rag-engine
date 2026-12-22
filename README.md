@@ -1,246 +1,180 @@
 # Enterprise RAG Engine
 
-> **Implementação de referência orientada a produção para Retrieval-Augmented Generation (RAG) com busca híbrida nativa no Qdrant, Cross-Encoder multilíngue e cache vetorial no Redis Stack.**
+[![CI](https://github.com/Erdeson-Monteiro/enterprise-rag-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Erdeson-Monteiro/enterprise-rag-engine/actions/workflows/ci.yml)
+[![Python 3.11 a 3.14](https://img.shields.io/badge/python-3.11%20a%203.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-green.svg)](LICENSE)
 
-[![CI](https://github.com/Erdeson-Monteiro/enterprise-rag-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Erdeson-Monteiro/enterprise-rag-engine/actions)
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Qdrant](https://img.shields.io/badge/Qdrant-Dense%20%2B%20Sparse%20RRF-DC244C)](https://qdrant.tech/)
-[![Redis Stack](https://img.shields.io/badge/Redis%20Stack-HNSW%20KNN-DC382D?logo=redis&logoColor=white)](https://redis.io/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+API que responde perguntas sobre os seus documentos e cita de onde tirou cada resposta (RAG). Ela indexa PDF, Markdown e texto, encontra os trechos relevantes com busca híbrida e reranking e monta a resposta a partir deles.
 
----
-
-## O que está implementado de ponta a ponta
-
-- **Embeddings neurais multilíngues + Sparse BM25 reais (ONNX local via FastEmbed, sem exigir API key):**
-  - Denso: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensões, PT-BR nativo).
-  - Esparso: `Qdrant/bm25` com stemmer em português para cálculo de IDF no servidor.
-  - Suporte nativo via HTTP para **OpenAI** (e gateways compatíveis) e **Ollama**; `LexicalHashBaseline` existe explicitamente apenas como baseline léxico determinístico para testes unitários rápidos.
-- **Busca híbrida 100% no servidor Qdrant (multi-worker / multi-réplica safe):**
-  - Coleção com vetores nomeados `dense` (`COSINE`) e `sparse` (`Modifier.IDF`).
-  - Fusão **Reciprocal Rank Fusion (RRF)** nativa no Qdrant (`Prefetch` + `FusionQuery`) ou fusão ponderada via `query_batch_points` em um único RPC — **zero BM25 em RAM**, **zero `scroll` na inicialização** e **zero locks em chamadas de rede**.
-- **Reranking neural Cross-Encoder:** `BAAI/bge-reranker-v2-m3-int8` (multilíngue INT8) calibrado com sigmoide atrás do `Reranker` Protocol, com explainability por componente (`vector`, `lexical`, `fused`, `rerank`).
-- **Cache semântico `O(log N)` no Redis Stack (RediSearch HNSW):**
-  - Índice `FT.CREATE ... VECTOR HNSW` consultado em **um único round-trip `FT.SEARCH KNN 1`** com pré-filtragem por `TAG` (`filter_sig`, `cache_kind`) e TTL nativo — sem varredura `SCAN/GET`.
-  - Cacheia tanto resultados de `/search` quanto **respostas completas geradas em `/ask`** (pulando a chamada à LLM com `llm_called=false` em hits semânticos).
-- **Ingestão real e ciclo de vida atômico de chunks:**
-  - Upload de arquivos **PDF, Markdown (`.md`) e TXT** em `POST /documents/upload` com chunking sentence-aware e overlap.
-  - Reindexar um documento limpa automaticamente os chunks antigos daquele `parent_id` antes de gravar os novos; `DELETE /documents/{id}` remove o documento único ou todos os chunks derivados de forma atômica.
-- **Geração RAG síncrona e streaming SSE:** `POST /ask` e `POST /ask/stream` (`text/event-stream` com eventos `sources`, `token` e `done`) com citações inline `[1]`, `[2]`, suporte a OpenAI, Ollama e fallback extrativo determinístico.
-- **Segurança e observabilidade:** inicialização limpa via `lifespan` do FastAPI, autenticação opcional `X-API-Key` (`hmac.compare_digest`), **rate limiting distribuído via Redis ZSET** com suporte a `X-Forwarded-For` (`TRUST_PROXY_HEADERS`), sanitização de `X-Request-ID`, logs estruturados em JSON e **histogramas Prometheus reais** (`_bucket`, `_sum`, `_count`) em `/metrics`.
-
----
-
-## Arquitetura
-
-```mermaid
-flowchart LR
-    Client["Client"] --> API["FastAPI (lifespan)\nAuth · Redis Rate Limit · JSON Logs · /metrics"]
-    API -->|POST /documents & /upload| Parser["PDF/MD/TXT Parser + Chunker\nAtomic delete_by_parent"]
-    Parser --> Models["FastEmbed ONNX\nDense PT-BR + Sparse BM25"]
-    Models --> Qdrant["Qdrant\nNamed Dense + Sparse (Modifier.IDF)\nServer-side Prefetch + RRF"]
-
-    API -->|POST /search & /ask| Cache["Redis Stack (RediSearch HNSW)\nSingle O(log N) FT.SEARCH KNN 1\nSearch + Answer Cache"]
-    Cache -->|Hit| Fast["Resposta imediata\ncache_hit=true · llm_called=false"]
-    Cache -->|Miss| Qdrant
-    Qdrant --> Rerank["Cross-Encoder\nBAAI/bge-reranker-v2-m3-int8"]
-    Rerank -->|/search| SearchOut["SearchResponse + ScoreBreakdown"]
-    Rerank -->|/ask & /ask/stream| LLM["LLM Provider\n(OpenAI | Ollama | Extractive)"]
-    LLM --> AskOut["Grounded Answer / SSE + Citations"]
-```
-
-Consulte [docs/architecture.md](docs/architecture.md) para os diagramas completos, contratos `Protocol` e ADRs (incluindo trade-offs conhecidos).
-
----
-
-## Benchmark real de relevância (`eval/`)
-
-Medido com modelos ONNX reais (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, `Qdrant/bm25` português e `BAAI/bge-reranker-v2-m3-int8`) sobre o corpus em [eval/dataset.json](eval/dataset.json): **50 documentos corporativos em PT-BR** com clusters de distratores próximos e **48 consultas** divididas em 3 categorias:
-- `exact_technical` (16): códigos de erro (`ERR-5048`, `ERR-3019`), CVEs (`CVE-2025-8841`), requisitos PCI-DSS e siglas exatas.
-- `hard_negative` (16): políticas muito próximas que exigem desambiguação (ex.: férias CLT vs estágio vs PJ vs plantão TI; viagem nacional vs internacional).
-- `semantic_paraphrase` (16): paráfrases semânticas em português com mínima ou nenhuma sobreposição de palavras-chave.
-
-| Modo | Recall@1 | Recall@3 | Recall@5 | MRR@5 | NDCG@5 | R@1 (`exact_technical`) | R@1 (`hard_negative`) | R@1 (`semantic_paraphrase`) | p50 (ms) | p95 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BM25-only (Sparse) | 0.750 | 0.854 | 0.875 | 0.799 | 0.818 | 1.000 | 0.938 | 0.312 | 5.45 | 6.60 |
-| Dense-only (Vector) | 0.812 | 0.938 | 0.958 | 0.872 | 0.894 | 0.875 | 0.812 | 0.750 | 4.68 | 5.52 |
-| Hybrid (Weighted) | 0.833 | 0.917 | 0.979 | 0.882 | 0.906 | 1.000 | 0.938 | 0.562 | 4.75 | 5.48 |
-| Hybrid (RRF) | 0.833 | 0.875 | 0.938 | 0.866 | 0.884 | 1.000 | 0.875 | 0.625 | 4.84 | 5.48 |
-| **Hybrid (RRF) + Cross-Encoder** | **0.958** | **0.958** | **0.958** | **0.958** | **0.958** | **1.000** | **1.000** | **0.875** | 1225.04 | 1385.49 |
-
-**Leitura dos trade-offs reais:**
-- `BM25-only` acerta `1.000` em códigos técnicos, mas cai para `0.312` em paráfrases PT-BR.
-- `Dense-only` sobe paráfrases para `0.750`, mas perde precisão em códigos exatos (`0.875`) e distratores próximos (`0.812`).
-- `Hybrid (RRF)` combina ambos em ~5 ms, e o **Cross-Encoder** eleva o Recall@1 global para **`0.958`** (`+20,8 pp` sobre BM25 e `+14,6 pp` sobre Dense) ao custo de ~1,2 s em CPU — justamente onde o cache semântico HNSW no Redis Stack elimina essa latência em consultas equivalentes.
-
-Para reproduzir localmente:
+Os modelos de busca rodam em CPU, na própria máquina e sem chave de API. Por padrão, a resposta é um recorte das fontes; para um texto redigido por LLM, basta configurar OpenAI (ou um serviço compatível) ou Ollama.
 
 ```bash
-make eval
+curl -s localhost:8000/ask -H 'Content-Type: application/json' \
+  -d '{"query": "O que preciso para acessar a VPN?"}'
 ```
 
----
+```jsonc
+{
+  "answer": "O acesso à VPN corporativa e aos ambientes AWS de produção exige autenticação multifator (MFA) com chave de hardware FIDO2/YubiKey ou aplicativo TOTP aprovado pela equipe de segurança. [1]",
+  "citations": [{ "index": 1, "document_id": "sec-mfa-vpn", "score": 0.765628, "metadata": { "department": "security", "topic": "auth" } }],
+  "sources": [/* trechos completos, com a nota de cada sinal da busca */],
+  "cache_hit": false,
+  "llm_called": false,
+  "provider": "extractive",
+  "latency_ms": 1822.49
+}
+```
 
-## Como executar
+## Destaques
 
-### Stack completo com Docker Compose (FastAPI + Qdrant + Redis Stack + FastEmbed)
+- **Busca híbrida dentro do Qdrant.** Embeddings multilíngues e BM25 com radicalização em português, combinados por RRF no próprio servidor. As réplicas da API não guardam índice.
+- **Reranking com cross-encoder.** Coloca o documento certo em primeiro lugar em 47 das 48 perguntas do [benchmark](#relevância). Sem ele, são 37.
+- **Sabe dizer "não encontrei".** Quando nenhum trecho atinge a relevância mínima, a resposta diz isso e o LLM nem é chamado.
+- **Cache semântico com segunda verificação.** Uma pergunta reescrita volta em cerca de 20 ms. Só que "erro ERR-5042" e "erro ERR-5048" são 99% similares para o modelo e têm respostas diferentes, então o cache também compara códigos, números, siglas e termos de contraste antes de reaproveitar.
+- **Falhas previsíveis.** Sem Redis, a API continua respondendo, sem cache. Sem Qdrant, devolve 503 e volta sozinha quando ele volta. Todo erro vai para os logs em JSON, com o id da requisição, e para as métricas do Prometheus.
+
+## Como funciona
+
+```mermaid
+flowchart TD
+    Doc["PDF, Markdown ou texto"] --> Chunk["Divisão em trechos"]
+    Chunk --> Emb["Embedding denso e BM25"]
+    Emb --> Qdrant[("Qdrant")]
+
+    Ask["Pergunta"] --> Cache{"Pergunta equivalente<br/>no cache?"}
+    Cache -->|"não"| Search["Busca densa e BM25,<br/>fundidas por RRF"]
+    Qdrant --> Search
+    Search --> Rerank["Cross-encoder reordena<br/>os 20 melhores trechos"]
+    Rerank --> Relevant{"Algum trecho<br/>relevante?"}
+    Relevant -->|"sim"| LLM["LLM ou extração<br/>de frases"]
+    LLM --> Answer["Resposta com citações"]
+    Cache -->|"sim"| Answer
+    Relevant -->|"não"| None["Não encontrei"]
+```
+
+As decisões de projeto e seus custos estão em [docs/architecture.md](docs/architecture.md).
+
+## Como rodar
+
+A API usa cerca de 2 GB de memória. A primeira inicialização baixa 800 MB de modelos; as seguintes levam poucos segundos.
+
+### Com Docker
 
 ```bash
 git clone https://github.com/Erdeson-Monteiro/enterprise-rag-engine.git
 cd enterprise-rag-engine
-
-docker compose up -d --build
-docker compose ps
+docker compose up --build --detach --wait
+python3 scripts/seed.py   # indexa 50 documentos de exemplo
 ```
 
-> Na primeira subida, o container baixa os modelos ONNX para o volume persistente `fastembed_cache`. Reinícios seguintes sobem em poucos segundos.
+Sobe a API, o Qdrant e o Redis Stack, acessíveis só a partir da própria máquina. A documentação interativa fica em <http://localhost:8000/docs>.
 
-- Documentação interativa (Swagger): <http://localhost:8000/docs>
-- Health check de dependências: <http://localhost:8000/health>
-- Métricas Prometheus: <http://localhost:8000/metrics>
+### Sem Docker
 
-### Execução local (Python 3.11+)
+Com o [uv](https://docs.astral.sh/uv/) instalado, nada mais precisa estar rodando. O Qdrant funciona embutido no processo e o cache fica em memória, então os dados somem quando a API para.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-
-make run
+uv sync
+uv run uvicorn app.main:app
+uv run python scripts/seed.py   # em outro terminal
 ```
 
----
+### Em produção
 
-## Endpoints da API
+Copie [.env.example](.env.example) para `.env` e ajuste pelo menos:
 
-| Método | Rota | Descrição |
+| Variável | Para quê |
+|---|---|
+| `APP_ENV=production` | Impede a API de subir sem `API_KEY` |
+| `API_KEY` | Exige o cabeçalho `X-API-Key` em todas as rotas de dados |
+| `LLM_PROVIDER` | `openai` ou `ollama`, para respostas redigidas |
+| `QDRANT_URL`, `QDRANT_API_KEY`, `REDIS_URL` | Servidores com TLS e senha |
+| `TRUST_PROXY_HEADERS=true` | Atrás de um proxy reverso, para limitar cada cliente e não o proxy |
+| `RATE_LIMIT_REQUESTS_PER_MINUTE` | O padrão, 120 por IP, é mais do que o cross-encoder aguenta em CPU |
+
+## API
+
+| Método | Rota | O que faz |
 |---|---|---|
-| `GET` | `/health` | Status da aplicação, modelos ativos e saúde de Qdrant / Redis Stack |
-| `GET` | `/metrics` | Métricas Prometheus com histogramas de latência e hits/misses por tipo |
-| `POST` | `/documents` | Indexa/atualiza documentos JSON (com `chunk: true` e substituição atômica) |
-| `POST` | `/documents/upload` | Upload de `.pdf`, `.md` ou `.txt` com extração de texto e chunking |
-| `GET` | `/documents/{id}` | Inspeciona um documento ou chunk (`doc:chunk-0`) |
-| `DELETE` | `/documents/{id}` | Apaga um chunk específico ou todos os chunks de um `parent_id` |
-| `POST` | `/search` | Busca `hybrid`, `dense` ou `sparse` com filtros, Cross-Encoder e cache HNSW |
-| `POST` | `/ask` | RAG completo com citações e cache semântico de resposta (`llm_called`) |
-| `POST` | `/ask/stream` | Streaming SSE (`sources`, `token`, `done`) |
-| `DELETE` | `/cache` | Limpa o índice de cache semântico |
-
-### Exemplos (`curl`)
-
-#### Upload de arquivo PDF ou Markdown
+| `POST` | `/documents` | Indexa documentos em JSON e substitui as versões anteriores |
+| `POST` | `/documents/upload` | Indexa um arquivo `.pdf`, `.md`, `.markdown` ou `.txt` |
+| `GET` | `/documents/{id}` | Devolve um documento e seus trechos |
+| `DELETE` | `/documents/{id}` | Remove um documento |
+| `POST` | `/search` | Devolve os trechos mais relevantes, com a nota de cada sinal |
+| `POST` | `/ask` | Responde com citações |
+| `POST` | `/ask/stream` | O mesmo, em Server-Sent Events: `sources`, `token` e, no fim, `done` ou `error` |
+| `DELETE` | `/cache` | Invalida o cache semântico |
+| `GET` | `/health` | Estado das dependências; 503 quando o Qdrant está fora |
+| `GET` | `/health/live` | Diz só se o processo está de pé |
+| `GET` | `/metrics` | Métricas do Prometheus |
 
 ```bash
-curl -X POST http://localhost:8000/documents/upload \
-  -F 'file=@politica.pdf' \
-  -F 'document_id=politica-seguranca' \
-  -F 'metadata_json={"department":"security"}' \
-  -F 'chunk=true'
+# Enviar um arquivo com metadados
+curl -s localhost:8000/documents/upload \
+  -F 'file=@politica.pdf' -F 'metadata_json={"department": "security"}'
+
+# Buscar só nos documentos de um departamento
+curl -s localhost:8000/search -H 'Content-Type: application/json' \
+  -d '{"query": "descanso anual remunerado", "top_k": 3, "filters": {"department": "hr"}}'
+
+# Receber a resposta em partes
+curl -sN localhost:8000/ask/stream -H 'Content-Type: application/json' \
+  -d '{"query": "O que preciso para acessar a VPN?"}'
 ```
 
-#### Busca híbrida com filtros de metadados
+## Relevância
+
+O benchmark usa o mesmo código da API sobre 50 documentos e 48 perguntas em português, escritos para este projeto. As perguntas se dividem em três grupos: códigos e siglas exatos, temas com documentos muito parecidos entre si e paráfrases quase sem palavras em comum com o texto.
+
+| Modo | Recall@1 (IC 95%) | Recall@3 | R@1 códigos | R@1 parecidos | R@1 paráfrases | p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 0,708 (0,57 a 0,82) | 0,833 | 1,000 | 0,875 | 0,250 | 1 ms |
+| Denso | 0,812 (0,68 a 0,90) | 0,938 | 0,875 | 0,812 | 0,750 | 8 ms |
+| Híbrido ponderado | 0,771 (0,63 a 0,87) | 0,958 | 1,000 | 0,875 | 0,438 | 9 ms |
+| Híbrido RRF | 0,771 (0,63 a 0,87) | 0,938 | 0,938 | 0,875 | 0,500 | 10 ms |
+| **Híbrido RRF + cross-encoder** | **0,979 (0,89 a 1,00)** | **1,000** | **1,000** | **1,000** | **0,938** | **2,1 s** |
+
+Latências em um notebook com Intel Core i5-13420H, sem GPU.
+
+- **A fusão sozinha não supera o modo denso.** O papel dela é levar o documento certo até o cross-encoder: ele está entre os 10 primeiros em 48 das 48 perguntas, contra 47 no denso e 43 no BM25.
+- **O cross-encoder responde por quase toda a latência.** Com `RERANK_CANDIDATES=10`, o p50 cai para 1,2 s sem perda neste corpus. O padrão é 20 porque bases reais são bem maiores que 50 documentos.
+- **Perguntas sem resposta:** 20 de 24 são recusadas antes do LLM. Entre as 48 que têm resposta, 43 chegam ao LLM com a fonte certa.
+
+Os resultados de recall são os mesmos no Qdrant embutido e em um servidor 1.20.4. Para reproduzir, rode `make eval`.
+
+### O cache troca respostas?
+
+Medimos com 100 pares de perguntas parecidas, metade com a mesma resposta e metade com respostas diferentes:
+
+| | Só com o limiar de similaridade | Com a verificação léxica |
+|---|---:|---:|
+| Respostas trocadas, em 50 pares | 12 | 1 |
+| Reaproveitamentos corretos, em 50 pares | 43 | 40 |
+
+O caso que passa é a troca de um verbo comum: "prazo para **contestar** uma multa" e "prazo para **pagar** uma multa".
+
+## Limites conhecidos
+
+- **O benchmark é pequeno.** Além disso, o corte de relevância e a verificação do cache foram ajustados em parte com esses mesmos dados. Meça com os seus documentos antes de confiar nos números.
+- **O cache ainda pode errar**, como mostrado acima. Se isso for inaceitável no seu caso, use `CACHE_BACKEND=none`.
+- **Não há controle de acesso por documento.** Quem tem a chave da API consulta tudo, e os filtros de metadados não são autorização.
+- **A ingestão é síncrona.** São cerca de 40 trechos por segundo na mesma máquina, com limite de 500 mil caracteres por requisição.
+- **Atualizações simultâneas do mesmo documento não são serializadas** e podem deixar trechos das duas versões até a próxima ingestão.
+- **PDFs digitalizados precisam de OCR** antes do envio.
+
+## Desenvolvimento
 
 ```bash
-curl -X POST http://localhost:8000/search \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "query": "como solicitar dias de descanso remunerado",
-    "mode": "hybrid",
-    "top_k": 5,
-    "filters": {"department": "hr"},
-    "use_reranker": true
-  }'
+uv sync                  # instala as versões travadas no uv.lock
+make check               # lint, tipos e testes unitários, sem rede
+make test-integration    # Qdrant e Redis reais: docker compose up -d qdrant redis
+make eval                # benchmark com os modelos reais, em alguns minutos
 ```
 
-#### Pergunta RAG com citações e streaming SSE
+O CI roda tudo isso, com os testes unitários nos Pythons 3.11 a 3.14, e ainda sobe a stack completa com Docker. Ele falha se o Recall@1 cair abaixo de 0,90 ou se o cache trocar mais respostas do que hoje.
 
-```bash
-# Síncrono (com cache de resposta em Redis Stack)
-curl -X POST http://localhost:8000/ask \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"Qual é a política de autenticação na VPN?","top_k":3}'
+Veja também [como contribuir](CONTRIBUTING.md), [como relatar uma vulnerabilidade](SECURITY.md) e o [histórico de mudanças](CHANGELOG.md).
 
-# Streaming SSE
-curl -N -X POST http://localhost:8000/ask/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"Qual é a política de autenticação na VPN?","top_k":3}'
-```
+## Licença
 
----
-
-## Testes, qualidade e CI
-
-```bash
-make check             # ruff check + ruff format --check + mypy + testes unitários (>=85% cov)
-make test-integration  # testes reais contra Qdrant v1.15.5 + Redis Stack 7.4
-make eval              # benchmark PT-BR com modelos ONNX reais
-```
-
-O pipeline em [.github/workflows/ci.yml](.github/workflows/ci.yml) executa três jobs independentes:
-1. **`quality`:** `ruff check`, `ruff format --check`, `mypy app` e `pytest -m "not integration"` com cobertura mínima de **85%** (**90%+ atual**).
-2. **`integration`:** sobe containers reais de **`qdrant/qdrant:v1.15.5`** e **`redis/redis-stack-server:7.4.0-v3`** e valida busca híbrida nativa, ciclo atômico de chunks, cache HNSW RediSearch, cache de resposta no `/ask` e rate limit distribuído.
-3. **`docker-build`:** valida o build da imagem Docker não-root de produção.
-
----
-
-## Configuração por ambiente
-
-Todas as variáveis estão em [.env.example](.env.example). Principais opções:
-
-| Variável | Padrão | Descrição |
-|---|---:|---|
-| `VECTOR_STORE_BACKEND` | `memory` | `memory` ou `qdrant` (`qdrant` no Docker Compose) |
-| `CACHE_BACKEND` | `memory` | `memory` ou `redis` (RediSearch HNSW no Docker Compose) |
-| `RATE_LIMIT_BACKEND` | `memory` | `memory` ou `redis` (ZSET distribuído no Docker Compose) |
-| `EMBEDDING_PROVIDER` | `fastembed` | `fastembed`, `openai`, `ollama` ou `lexical_hash` (testes) |
-| `SPARSE_PROVIDER` | `fastembed_bm25` | `fastembed_bm25` (`Qdrant/bm25`) ou `lexical_tf` (testes) |
-| `RERANKER_PROVIDER` | `fastembed` | `fastembed` (`BAAI/bge-reranker-v2-m3-int8`), `lexical` ou `none` |
-| `LLM_PROVIDER` | `extractive` | `extractive`, `openai` ou `ollama` |
-| `FUSION_STRATEGY` | `rrf` | `rrf` (nativo no Qdrant) ou `weighted` |
-| `SEMANTIC_CACHE_THRESHOLD` | `0.92` | Similaridade cosseno mínima para cache hit |
-| `TRUST_PROXY_HEADERS` | `false` | Lê IP real de `X-Forwarded-For` atrás de reverse proxy |
-| `API_KEY` | vazio | Quando definido, exige cabeçalho `X-API-Key` |
-
----
-
-## Estrutura do projeto
-
-```text
-app/
-├── cache.py          # RediSearch HNSW O(log N) + InMemory LRU/TTL (search + ask)
-├── config.py         # Configurações tipadas via Pydantic Settings
-├── embeddings.py     # FastEmbed ONNX (Dense PT-BR + Sparse BM25), OpenAI, Ollama, baseline
-├── generation.py     # RAGPipeline (answer cache + SSE stream) e LLMProviders
-├── ingestion.py      # Extração de texto para uploads PDF, Markdown e TXT
-├── main.py           # FastAPI factory com lifespan, middlewares e rotas REST/SSE
-├── observability.py  # Logs estruturados em JSON e histogramas Prometheus
-├── reranker.py       # FastEmbed Cross-Encoder (BAAI/bge-reranker-v2-m3-int8) e lexical
-├── retrieval.py      # HybridSearchEngine lock-free com ciclo atômico de chunks
-├── schemas.py        # Contratos Pydantic v2 com validação estrita e exemplos OpenAPI
-├── security.py       # X-API-Key, Redis/InMemory RateLimiter, X-Forwarded-For, Request-ID
-├── stores.py         # QdrantVectorStore (Dense+Sparse RRF nativo) e InMemoryVectorStore
-└── text.py           # Normalização multilíngue, tokenização e chunker sentence-aware
-docs/
-└── architecture.md   # Diagramas detalhados, fronteiras Protocol e ADRs
-eval/
-├── dataset.json      # 50 docs PT-BR + 48 queries (exact, hard_negative, semantic_paraphrase)
-└── evaluate.py       # Benchmark Recall@1/3/5, MRR@5, NDCG@5 e latência por categoria
-tests/
-├── conftest.py       # Fixtures isoladas com lifespan
-├── test_api.py       # API REST, upload PDF/MD, ciclo de chunks, SSE, proxy rate limit
-├── test_cache.py     # Tie-breaking, TTL, LRU, RediSearch FT.SEARCH KNN e Redis rate limit
-├── test_generation.py# Extractive, OpenAI/Ollama sync+stream e skip de LLM no answer cache
-├── test_integration.py # Testes reais contra Qdrant v1.15.5 + Redis Stack 7.4 + FastEmbed
-├── test_retrieval.py # Normalização, chunking, wrappers FastEmbed, fusão e benchmark
-└── test_stores.py    # Qdrant named dense+sparse RRF, batch weighted e delete por parent_id
-```
-
----
-
-## Contribuição, segurança e licença
-
-- Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Segurança: [SECURITY.md](SECURITY.md)
-- Licença: [MIT](LICENSE)
+[MIT](LICENSE)

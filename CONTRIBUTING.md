@@ -1,24 +1,28 @@
-# Contributing
+# Como contribuir
 
-Obrigado pelo interesse em contribuir com o **Enterprise RAG Engine**!
+Obrigado pelo interesse! Para mudanças grandes, abra uma issue antes, para combinarmos o caminho.
 
-## Fluxo de contribuição
+## Ambiente
 
-1. Crie uma branch focada a partir de `main` (ex.: `feat/cross-encoder-reranker`).
-2. Instale as dependências de desenvolvimento:
-   ```bash
-   pip install -e ".[dev]"
-   ```
-3. Execute todas as validações locais antes de abrir o PR:
-   ```bash
-   make check
-   ```
-   Isso executa `ruff check`, `ruff format --check`, `mypy app`, `pytest --cov=app` (cobertura mínima de 85%) e `python -m eval.evaluate`.
-4. Siga o padrão **Conventional Commits** (ex.: `feat(retrieval): adiciona suporte a filtros compostos`).
-5. Abra um Pull Request descrevendo motivação, comportamento, testes adicionados e impacto operacional.
+Você precisa do [uv](https://docs.astral.sh/uv/) e, para os testes de integração, do Docker.
 
-## Regras importantes
+```bash
+uv sync
+make check
+```
 
-- Nunca versione `.env`, chaves de API, dados corporativos ou artefatos de build.
-- Novas funcionalidades precisam incluir testes unitários e/ou de integração isolados.
-- Alterações em busca ou ranking devem ser acompanhadas do comparativo gerado por `make eval`.
+`make check` roda lint, verificação de tipos e os testes unitários, sem rede e em menos de um minuto. Rode `make` para ver os outros comandos.
+
+## Antes de abrir o pull request
+
+- `make check` passa. A cobertura mínima é de 90%.
+- Correções de bug trazem um teste que falha sem elas.
+- Mudou algo em Qdrant, Redis ou nos modelos? Rode também `docker compose up -d qdrant redis` e `make test-integration`.
+- Mudou busca, reranking ou cache? Inclua no pull request o resultado de `make eval` antes e depois.
+- Dependência nova ou atualizada? Rode `uv lock` e inclua o `uv.lock` no commit.
+
+As mensagens de commit seguem [Conventional Commits](https://www.conventionalcommits.org/pt-br/), como `fix(cache): recusa perguntas com códigos diferentes`.
+
+Código, nomes e comentários ficam em inglês. Documentação, issues e pull requests, em português.
+
+Nunca inclua `.env`, chaves ou dados reais de empresas ou clientes, nem em testes.
